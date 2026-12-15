@@ -227,6 +227,35 @@ fn a_decimal_group_key_reads_back_into_a_float_column_as_a_float() {
     );
 }
 
+/// Every carrier reads into a `BigDecimal` and back, except a PostgreSQL
+/// `NaN` or infinity, a fraction in an `i64` decimal and a value past the
+/// carrier's range.
+#[test]
+fn a_decimal_reads_into_a_big_decimal_and_back() {
+    fn round_trip<D: ScalarDecimal + PartialEq + core::fmt::Debug>(text: &str) {
+        let value = D::parse_decimal(text).expect("a decimal");
+        let big = value.to_big_decimal().expect("a BigDecimal").into_owned();
+        assert_eq!(D::from_big_decimal(big), Some(value), "{text}");
+    }
+    round_trip::<<Postgres as Backend>::Decimal>("-1.25");
+    round_trip::<<MySql as Backend>::Decimal>("-1.25");
+    round_trip::<i64>("-125");
+    for unheld in ["NaN", "Infinity", "-Infinity"] {
+        let numeric = <Postgres as Backend>::Decimal::parse_decimal(unheld).expect("a numeric");
+        assert_eq!(numeric.to_big_decimal(), None, "{unheld}");
+    }
+    let big = |text: &str| {
+        text.parse::<bigdecimal::BigDecimal>()
+            .expect("a BigDecimal")
+    };
+    assert_eq!(<i64 as ScalarDecimal>::from_big_decimal(big("1.5")), None);
+    assert_eq!(<i64 as ScalarDecimal>::from_big_decimal(big("1e19")), None);
+    assert_eq!(
+        <Postgres as Backend>::Decimal::from_big_decimal(big("1e200000")),
+        None
+    );
+}
+
 /// An embedder's `i64` decimal leaves its range where the `i64` does, which
 /// the VM refuses rather than wrapping.
 #[test]
