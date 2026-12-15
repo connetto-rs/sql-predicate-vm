@@ -162,6 +162,59 @@ fn vm_row(cells: &Cells) -> [Value<SQLite>; 4] {
     ]
 }
 
+/// The VM's answer and SQLite's for `condition` over `cells`, or `None` when
+/// the VM does not compile the condition.
+fn answers(condition: &str, cells: &Cells) -> Option<(Answer, Answer)> {
+    let database = ParserDB::parse::<SQLiteDialect>(TABLE).expect("the table parses");
+    let table = catalog::table_id::<SQLite, _>(&database, "t").expect("table t");
+    let expression = Parser::new(&SQLiteDialect {})
+        .try_with_sql(condition)
+        .and_then(|mut parser| parser.parse_expr())
+        .expect("the condition parses");
+    let compiled =
+        compile::<SQLite, _>(&expression, table, &database, &SQLiteDialect {}, None).ok()?;
+    let connection = rusqlite::Connection::open_in_memory().expect("an in-memory database");
+    connection
+        .execute_batch(TABLE)
+        .expect("the table is created");
+    connection
+        .execute(
+            "INSERT INTO t VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![cells.i, cells.r, cells.s, cells.bl],
+        )
+        .expect("the row is inserted");
+    let answer = match Vm::<SQLite>::new().eval(&compiled.program, &vm_row(cells)[..]) {
+        Ok(possible) => match possible.tri() {
+            Tri::True => Answer::True,
+            Tri::False => Answer::False,
+            Tri::Unknown => Answer::Null,
+        },
+        Err(VmError::Refused(_)) => Answer::Raises,
+        Err(error) => panic!("{condition}: {error:?}"),
+    };
+    Some((answer, sqlite_answer(&connection, condition)))
+}
+
+#[test]
+fn a_float_result_at_the_edge_of_the_range_is_answered_as_sqlite_answers() {
+    let real = |r| Cells {
+        i: None,
+        r: Some(r),
+        s: None,
+        bl: None,
+    };
+    for (condition, cells) in [
+        ("r = r * r - (r + r)", real(1e308)),
+        ("r * 10.0 > 0", real(1e308)),
+        ("r * r = 0", real(1e-308)),
+        ("r / 1e-10 > 0", real(1e308)),
+        ("(r * r) / (r * r) IS NULL", real(1e308)),
+    ] {
+        let (answer, expected) = answers(condition, &cells).expect("the VM compiles it");
+        assert_eq!(answer, expected, "{condition} over {cells:?}");
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 4096,
@@ -171,35 +224,8 @@ proptest! {
 
     #[test]
     fn the_vm_gives_sqlite_answers(condition in predicate(), cells in cells()) {
-        let database = ParserDB::parse::<SQLiteDialect>(TABLE).expect("the table parses");
-        let table = catalog::table_id::<SQLite, _>(&database, "t").expect("table t");
-        let expression = Parser::new(&SQLiteDialect {})
-            .try_with_sql(&condition)
-            .and_then(|mut parser| parser.parse_expr())
-            .expect("the condition parses");
-        let Ok(compiled) =
-            compile::<SQLite, _>(&expression, table, &database, &SQLiteDialect {}, None)
-        else {
-            return Ok(());
-        };
-        let connection = rusqlite::Connection::open_in_memory().expect("an in-memory database");
-        connection.execute_batch(TABLE).expect("the table is created");
-        connection
-            .execute(
-                "INSERT INTO t VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![cells.i, cells.r, cells.s, cells.bl],
-            )
-            .expect("the row is inserted");
-        let expected = sqlite_answer(&connection, &condition);
-        let answer = match Vm::<SQLite>::new().eval(&compiled.program, &vm_row(&cells)[..]) {
-            Ok(possible) => match possible.tri() {
-                Tri::True => Answer::True,
-                Tri::False => Answer::False,
-                Tri::Unknown => Answer::Null,
-            },
-            Err(VmError::Refused(_)) => Answer::Raises,
-            Err(error) => panic!("{condition}: {error:?}"),
-        };
-        prop_assert_eq!(answer, expected, "{} over {:?}", condition, cells);
+        if let Some((answer, expected)) = answers(&condition, &cells) {
+            prop_assert_eq!(answer, expected, "{} over {:?}", condition, cells);
+        }
     }
 }

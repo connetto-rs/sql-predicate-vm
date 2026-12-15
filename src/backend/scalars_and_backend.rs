@@ -495,6 +495,28 @@ pub trait Backend: 'static {
     where
         Self: Sized;
 
+    /// The value one float `operation` answers on this engine for `left`
+    /// and `right`, the result held at `width`.
+    ///
+    /// Required, and per backend, because the engines disagree at the edges
+    /// of the range. Measured, PostgreSQL 18 raises when a result overflows
+    /// from finite operands and when a product or quotient of nonzero
+    /// operands underflows to zero, MySQL 8.4 raises on the overflow alone,
+    /// and SQLite keeps an infinity and answers `NULL` for a `NaN`.
+    ///
+    /// # Errors
+    ///
+    /// [`EvaluationRefusal::FloatOutOfRange`](crate::vm::refusal::EvaluationRefusal::FloatOutOfRange)
+    /// where this engine raises.
+    fn float_arithmetic(
+        operation: crate::vm::refusal::ArithmeticOp,
+        left: Self::Float,
+        right: Self::Float,
+        width: crate::bytecode::FloatResult,
+    ) -> Result<Value<Self>, crate::vm::refusal::EvaluationRefusal>
+    where
+        Self: Sized;
+
     /// The exact type a declaration of `family` names on this engine.
     ///
     /// Required rather than defaulted, because the spellings differ: `real`

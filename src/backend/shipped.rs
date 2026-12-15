@@ -10,6 +10,7 @@ use super::{
     Backend, ColumnComparisonOf, GroupKeyEncoder, NoCustomScalars, NumericWidening, ScalarFamily,
     SqliteJson, TextRule, Value,
 };
+use crate::vm::refusal::{ArithmeticOp, EvaluationRefusal};
 use alloc::string::ToString;
 use sql_values::postgres::PgNumeric;
 
@@ -57,6 +58,31 @@ fn postgres_trailing_spaces<V: postgres_jsonb_canonical::PgVersion + 'static>(
     }
 }
 
+/// `left operation right` in `f64`, held at `width`.
+///
+/// One `f64` operation rounded to float4 is the float4 operation, since
+/// `f64` carries more than twice float4's precision.
+fn float_result(
+    operation: ArithmeticOp,
+    left: f64,
+    right: f64,
+    width: crate::bytecode::FloatResult,
+) -> f64 {
+    let result = match operation {
+        ArithmeticOp::Add => left + right,
+        ArithmeticOp::Subtract => left - right,
+        ArithmeticOp::Multiply => left * right,
+        ArithmeticOp::Divide => left / right,
+        ArithmeticOp::Negate => -left,
+        ArithmeticOp::Modulo => left % right,
+    };
+    if width == Some(super::scalar_value::FloatWidth::Single) {
+        super::scalar_value::at_float4(result)
+    } else {
+        result
+    }
+}
+
 /// Postgres backend marker, parameterised by the server major it targets.
 ///
 /// The default covers the newest supported server. Name another, as `Postgres<Pg14>`, to
@@ -67,6 +93,37 @@ pub struct Postgres<V = postgres_jsonb_canonical::Pg18>(core::marker::PhantomDat
 impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
     fn hold_float_at_single(value: f64) -> f64 {
         super::scalar_value::at_float4(value)
+    }
+
+    /// Measured on 18.7, as `float8_mul` and its siblings check: an
+    /// infinite result from finite operands raises, as does a zero product
+    /// or quotient of nonzero operands, while `'Infinity' - 'Infinity'` is
+    /// `NaN`.
+    fn float_arithmetic(
+        operation: ArithmeticOp,
+        left: f64,
+        right: f64,
+        width: crate::bytecode::FloatResult,
+    ) -> Result<Value<Self>, EvaluationRefusal> {
+        let result = float_result(operation, left, right, width);
+        let overflow = result.is_infinite()
+            && left.is_finite()
+            && (operation == ArithmeticOp::Divide || right.is_finite());
+        let underflow = result == 0.0
+            && left != 0.0
+            && match operation {
+                ArithmeticOp::Multiply => right != 0.0,
+                ArithmeticOp::Divide => right.is_finite(),
+                ArithmeticOp::Add
+                | ArithmeticOp::Subtract
+                | ArithmeticOp::Negate
+                | ArithmeticOp::Modulo => false,
+            };
+        if overflow || underflow {
+            Err(EvaluationRefusal::FloatOutOfRange { operation })
+        } else {
+            Ok(Value::Float(result))
+        }
     }
 
     /// Measured on 16.11: two float4 operands keep a float4 result, while
@@ -533,6 +590,22 @@ impl<C: MySqlTableNameCase> Backend for MySql<C> {
         super::scalar_value::at_float4(value)
     }
 
+    /// Measured on 8.4.13: `1e308 * 10` and `1e308 / 1e-10` raise `DOUBLE value
+    /// is out of range`, while `1e-308 * 1e-308` is `0`.
+    fn float_arithmetic(
+        operation: ArithmeticOp,
+        left: f64,
+        right: f64,
+        width: crate::bytecode::FloatResult,
+    ) -> Result<Value<Self>, EvaluationRefusal> {
+        let result = float_result(operation, left, right, width);
+        if result.is_infinite() {
+            Err(EvaluationRefusal::FloatOutOfRange { operation })
+        } else {
+            Ok(Value::Float(result))
+        }
+    }
+
     /// Measured on 8.4.11: `FLOAT + FLOAT + FLOAT` answers the double sum,
     /// so a float4 operand promotes and nothing is held at float4.
     fn float_arithmetic_width(
@@ -867,6 +940,21 @@ pub struct SQLite;
 impl Backend for SQLite {
     fn hold_float_at_single(value: f64) -> f64 {
         super::scalar_value::at_float4(value)
+    }
+
+    /// Measured on 3.51: `1e308 * 10` is `Inf`, and `Inf - Inf` is `NULL`.
+    fn float_arithmetic(
+        operation: ArithmeticOp,
+        left: f64,
+        right: f64,
+        width: crate::bytecode::FloatResult,
+    ) -> Result<Value<Self>, EvaluationRefusal> {
+        let result = float_result(operation, left, right, width);
+        Ok(if result.is_nan() {
+            Value::Null
+        } else {
+            Value::Float(result)
+        })
     }
 
     /// SQLite has one floating type and it is float8, so no result is held
@@ -1265,6 +1353,38 @@ mod tests {
 
     fn decode(family: ScalarFamily, text: &str) -> Option<Value<SQLite>> {
         SQLite::decode_group_value(ValueKind::from(family), Value::String(text.into()))
+    }
+
+    /// Measured on MySQL 8.4.13 over `DOUBLE` cells.
+    #[test]
+    fn mysql_raises_on_a_float_overflow_and_keeps_an_underflow() {
+        use super::MySql;
+        use crate::backend::FloatWidth;
+        use crate::vm::refusal::{ArithmeticOp, EvaluationRefusal};
+
+        let double = Some(FloatWidth::Double);
+        for (operation, left, right) in [
+            (ArithmeticOp::Multiply, 1e308, 10.0),
+            (ArithmeticOp::Add, 1e308, 1e308),
+            (ArithmeticOp::Divide, 1e308, 1e-10),
+            (ArithmeticOp::Multiply, -1e308, 10.0),
+        ] {
+            assert_eq!(
+                MySql::<super::NamesStoredAsWritten>::float_arithmetic(
+                    operation, left, right, double
+                ),
+                Err(EvaluationRefusal::FloatOutOfRange { operation })
+            );
+        }
+        assert_eq!(
+            MySql::<super::NamesStoredAsWritten>::float_arithmetic(
+                ArithmeticOp::Multiply,
+                1e-308,
+                1e-308,
+                double
+            ),
+            Ok(Value::Float(0.0))
+        );
     }
 
     /// SQLite stores temporals and decimals as TEXT, so a group value read back parses into its family.

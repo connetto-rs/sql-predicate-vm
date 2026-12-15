@@ -60,6 +60,14 @@ pub enum EvaluationRefusal {
     /// normally. PostgreSQL only, since MySQL's `DECIMAL` holds at most 65
     /// digits and SQLite compares through the exact rule instead.
     DecimalOutsideFloatRange,
+    /// A float result leaves its type's range from finite operands, or a
+    /// product or quotient of nonzero operands rounds to zero, where
+    /// PostgreSQL raises `value out of range: overflow` or `underflow` and
+    /// MySQL raises `DOUBLE value is out of range` for the overflow alone.
+    FloatOutOfRange {
+        /// The operation whose result left the range.
+        operation: ArithmeticOp,
+    },
     /// The operands are kinds the operation is not computed over in process.
     /// Registration refuses such a pair, so only a cell whose kind contradicts
     /// its column's declared type reaches this, which a conforming event

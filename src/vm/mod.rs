@@ -580,20 +580,31 @@ impl<B: Backend> Vm<B> {
             }
 
             Instruction::Add(width) => {
-                self.execute_binary_value_op(src, arithmetic_add::<B>, *width)?;
+                let width = *width;
+                self.execute_binary_value_op(src, |a, b| arithmetic_add::<B>(a, b, width), width)?;
             }
             Instruction::Subtract(width) => {
-                self.execute_binary_value_op(src, arithmetic_subtract::<B>, *width)?;
-            }
-            Instruction::Multiply(width) => {
-                self.execute_binary_value_op(src, arithmetic_multiply::<B>, *width)?;
-            }
-            Instruction::Divide(width, quotient) => {
-                let quotient = *quotient;
+                let width = *width;
                 self.execute_binary_value_op(
                     src,
-                    |a, b| arithmetic_divide::<B>(a, b, quotient),
-                    *width,
+                    |a, b| arithmetic_subtract::<B>(a, b, width),
+                    width,
+                )?;
+            }
+            Instruction::Multiply(width) => {
+                let width = *width;
+                self.execute_binary_value_op(
+                    src,
+                    |a, b| arithmetic_multiply::<B>(a, b, width),
+                    width,
+                )?;
+            }
+            Instruction::Divide(width, quotient) => {
+                let (width, quotient) = (*width, *quotient);
+                self.execute_binary_value_op(
+                    src,
+                    |a, b| arithmetic_divide::<B>(a, b, quotient, width),
+                    width,
                 )?;
             }
             Instruction::Modulo(width) => {

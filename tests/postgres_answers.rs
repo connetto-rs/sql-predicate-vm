@@ -137,6 +137,20 @@ const CASES: &[Case] = &[
     case("r = d", &[("r", "0.1"), ("d", "0.1")], False),
     case("r < d", &[("r", "1"), ("d", "1.5")], True),
     case("d > n", &[("d", "1e+300"), ("n", "1")], True),
+    case("d * 10 > 0", &[("d", "1e+308")], Raises("22003")),
+    case("d + d > 0", &[("d", "1e+308")], Raises("22003")),
+    case("d - -d > 0", &[("d", "1e+308")], Raises("22003")),
+    case("d * d = 0", &[("d", "1e-308")], Raises("22003")),
+    case("d / 1e-10 > 0", &[("d", "1e+308")], Raises("22003")),
+    case("d / 1e300 = 0", &[("d", "1e-308")], Raises("22003")),
+    case("d / d > 0", &[("d", "Infinity")], True),
+    case("d - d > 1e308", &[("d", "Infinity")], True),
+    case("d * 0 > 1e308", &[("d", "Infinity")], True),
+    case("-d < 0", &[("d", "1e+308")], True),
+    case("r * r > 0", &[("r", "1e+30")], Raises("22003")),
+    case("r + r > 0", &[("r", "3e+38")], Raises("22003")),
+    case("r * r = 0", &[("r", "1e-30")], Raises("22003")),
+    case("r * d > 0", &[("r", "1e+30"), ("d", "1e+30")], True),
     // Text under the C collation.
     case("s = 'abc'", &[("s", "abc")], True),
     case("s < 'abd'", &[("s", "abc")], True),
@@ -287,7 +301,8 @@ fn sqlstate(refusal: EvaluationRefusal) -> &'static str {
     match refusal {
         EvaluationRefusal::IntegerOverflow { .. }
         | EvaluationRefusal::DecimalOutOfRange { .. }
-        | EvaluationRefusal::DecimalOutsideFloatRange => "22003",
+        | EvaluationRefusal::DecimalOutsideFloatRange
+        | EvaluationRefusal::FloatOutOfRange { .. } => "22003",
         EvaluationRefusal::DivisionByZero { .. } => "22012",
         EvaluationRefusal::LikePatternEndsWithEscape => "22025",
         EvaluationRefusal::DatetimeOutOfRange { .. } => "22008",

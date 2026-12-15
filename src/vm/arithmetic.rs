@@ -4,6 +4,7 @@ use super::refusal::{ArithmeticOp, DivisionByZero, EvaluationRefusal, IntegerOve
 use crate::backend::{
     Backend, DecimalQuotientError, DivisionPrecisionIncrement, ScalarDecimal as _, Value,
 };
+use crate::bytecode::FloatResult;
 use alloc::string::ToString as _;
 use bigdecimal::{
     num_bigint::{BigInt, Sign},
@@ -122,15 +123,16 @@ fn promoted(operation: ArithmeticOp, a: i64, b: i64) -> f64 {
 pub(crate) fn arithmetic_add<B: Backend>(
     a: Value<B>,
     b: Value<B>,
+    width: FloatResult,
 ) -> Result<Value<B>, EvaluationRefusal> {
     if let Some(absent) = absent_binary(&a, &b) {
         return Ok(absent);
     }
     Ok(match (a, b) {
         (Value::Int(x), Value::Int(y)) => return B::integer_binary(ArithmeticOp::Add, x, y),
-        (Value::Float(x), Value::Float(y)) => Value::Float(x + y),
-        (Value::Int(x), Value::Float(y)) => Value::Float(widened::<B>(&x, ArithmeticOp::Add)? + y),
-        (Value::Float(x), Value::Int(y)) => Value::Float(x + widened::<B>(&y, ArithmeticOp::Add)?),
+        (a @ (Value::Int(_) | Value::Float(_)), b @ (Value::Int(_) | Value::Float(_))) => {
+            return float_arithmetic::<B>(ArithmeticOp::Add, a, b, width)
+        }
         (Value::Decimal(x), Value::Decimal(y)) => decimal(x.checked_sum(&y), ArithmeticOp::Add)?,
         (a, b) => return super::temporal::add(a, b),
     })
@@ -144,18 +146,15 @@ pub(crate) fn arithmetic_add<B: Backend>(
 pub(crate) fn arithmetic_subtract<B: Backend>(
     a: Value<B>,
     b: Value<B>,
+    width: FloatResult,
 ) -> Result<Value<B>, EvaluationRefusal> {
     if let Some(absent) = absent_binary(&a, &b) {
         return Ok(absent);
     }
     Ok(match (a, b) {
         (Value::Int(x), Value::Int(y)) => return B::integer_binary(ArithmeticOp::Subtract, x, y),
-        (Value::Float(x), Value::Float(y)) => Value::Float(x - y),
-        (Value::Int(x), Value::Float(y)) => {
-            Value::Float(widened::<B>(&x, ArithmeticOp::Subtract)? - y)
-        }
-        (Value::Float(x), Value::Int(y)) => {
-            Value::Float(x - widened::<B>(&y, ArithmeticOp::Subtract)?)
+        (a @ (Value::Int(_) | Value::Float(_)), b @ (Value::Int(_) | Value::Float(_))) => {
+            return float_arithmetic::<B>(ArithmeticOp::Subtract, a, b, width)
         }
         (Value::Decimal(x), Value::Decimal(y)) => {
             decimal(x.checked_difference(&y), ArithmeticOp::Subtract)?
@@ -172,18 +171,15 @@ pub(crate) fn arithmetic_subtract<B: Backend>(
 pub(crate) fn arithmetic_multiply<B: Backend>(
     a: Value<B>,
     b: Value<B>,
+    width: FloatResult,
 ) -> Result<Value<B>, EvaluationRefusal> {
     if let Some(absent) = absent_binary(&a, &b) {
         return Ok(absent);
     }
     Ok(match (a, b) {
         (Value::Int(x), Value::Int(y)) => return B::integer_binary(ArithmeticOp::Multiply, x, y),
-        (Value::Float(x), Value::Float(y)) => Value::Float(x * y),
-        (Value::Int(x), Value::Float(y)) => {
-            Value::Float(widened::<B>(&x, ArithmeticOp::Multiply)? * y)
-        }
-        (Value::Float(x), Value::Int(y)) => {
-            Value::Float(x * widened::<B>(&y, ArithmeticOp::Multiply)?)
+        (a @ (Value::Int(_) | Value::Float(_)), b @ (Value::Int(_) | Value::Float(_))) => {
+            return float_arithmetic::<B>(ArithmeticOp::Multiply, a, b, width)
         }
         (Value::Decimal(x), Value::Decimal(y)) => {
             decimal(x.checked_product(&y), ArithmeticOp::Multiply)?
@@ -212,6 +208,7 @@ pub(crate) fn arithmetic_divide<B: Backend>(
     a: Value<B>,
     b: Value<B>,
     quotient: crate::bytecode::Quotient,
+    width: FloatResult,
 ) -> Result<Value<B>, EvaluationRefusal> {
     if let Some(absent) = absent_binary(&a, &b) {
         return Ok(absent);
@@ -230,23 +227,22 @@ pub(crate) fn arithmetic_divide<B: Backend>(
                 }
             }
         }
-        (Value::Float(x), Value::Float(y)) => {
+        (a @ (Value::Int(_) | Value::Float(_)), Value::Float(y)) => {
             if let Some(null) = zero_divisor::<B, _>(&y, ArithmeticOp::Divide)? {
                 return Ok(null);
             }
-            Value::Float(x / y)
-        }
-        (Value::Int(x), Value::Float(y)) => {
-            if let Some(null) = zero_divisor::<B, _>(&y, ArithmeticOp::Divide)? {
-                return Ok(null);
-            }
-            Value::Float(widened::<B>(&x, ArithmeticOp::Divide)? / y)
+            return float_arithmetic::<B>(ArithmeticOp::Divide, a, Value::Float(y), width);
         }
         (Value::Float(x), Value::Int(y)) => {
             if let Some(null) = zero_divisor::<B, _>(&y, ArithmeticOp::Divide)? {
                 return Ok(null);
             }
-            Value::Float(x / widened::<B>(&y, ArithmeticOp::Divide)?)
+            return float_arithmetic::<B>(
+                ArithmeticOp::Divide,
+                Value::Float(x),
+                Value::Int(y),
+                width,
+            );
         }
         // The engine decides zero itself, as PostgreSQL's `NaN / 0` is `NaN`.
         (Value::Decimal(x), Value::Decimal(y)) => match B::decimal_quotient(x, y, quotient) {
@@ -295,6 +291,28 @@ pub(crate) fn arithmetic_modulo<B: Backend>(
             operation: ArithmeticOp::Modulo,
         }),
     }
+}
+
+/// `a operation b` over two numbers at least one of which is a float, an
+/// integer read as this backend's float, answered by
+/// [`Backend::float_arithmetic`].
+///
+/// # Errors
+///
+/// [`EvaluationRefusal::OperandKinds`] for an integer this backend does not
+/// read as a float, and the backend's own refusal of the result.
+fn float_arithmetic<B: Backend>(
+    operation: ArithmeticOp,
+    a: Value<B>,
+    b: Value<B>,
+    width: FloatResult,
+) -> Result<Value<B>, EvaluationRefusal> {
+    let float = |value: Value<B>| match value {
+        Value::Float(float) => Ok(float),
+        Value::Int(integer) => widened::<B>(&integer, operation),
+        _ => Err(EvaluationRefusal::OperandKinds { operation }),
+    };
+    B::float_arithmetic(operation, float(a)?, float(b)?, width)
 }
 
 /// An integer operand beside a float, read as this backend's float.
