@@ -332,6 +332,17 @@ const CASES: &[Case] = &[
     case("by > '\\x00'", &[("by", "\\x00ff")], True),
     case("by = 'ab'", &[("by", "\\x6162")], True),
     case("j IS NOT NULL", &[("j", "{\"a\": 1}")], True),
+    // Typed constants.
+    case("n = CAST('1.5' AS numeric)", &[("n", "1.50")], True),
+    case("i = CAST('1.5' AS numeric)", &[("i", "1")], False),
+    case("i < '1.5'::numeric", &[("i", "1")], True),
+    case("CAST(1 AS integer) = CAST(1 AS numeric)", &[], True),
+    case("s = text 'x'", &[("s", "x")], True),
+    case("s = CAST('x' AS text)", &[("s", "y")], False),
+    case("dt = DATE '2026-01-02'", &[("dt", "2026-01-02")], True),
+    case("n = CAST(NULL AS numeric)", &[("n", "1")], Null),
+    case("CAST('t' AS boolean)", &[], True),
+    case("i IN (CAST(1 AS integer), 2)", &[("i", "1")], True),
 ];
 
 /// Conditions the VM may leave to PostgreSQL by refusing to compile them, and
