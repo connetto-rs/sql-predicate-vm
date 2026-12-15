@@ -18,15 +18,15 @@ use crate::ColumnId;
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
-/// The width an arithmetic instruction's float result is held at, or
-/// `None` when the operation is not on floats.
+/// The width an arithmetic instruction's result is computed at, or `None`
+/// when its operands declare none.
 ///
 /// Resolved at compile time from the operands' declared widths, because it
 /// is a property of the expression rather than of the values that reach it:
 /// PostgreSQL computes `real + real` in float4 and promotes `real * 3` to
-/// double precision, so two programs over the same cells hold their results
-/// differently.
-pub type FloatResult = Option<crate::backend::FloatWidth>;
+/// double precision, and raises on `integer + 1` past 2147483647, so two
+/// programs over the same cells answer differently.
+pub type ResultWidth = Option<crate::backend::NumericWidth>;
 
 /// What one `/` needs to answer, resolved once at registration.
 ///
@@ -225,17 +225,17 @@ pub enum Instruction<B: Backend> {
     /// cross-scalar and `Missing` / `Null` operands) yields `Value::Null`.
     ///
     /// Stack: `[..., a, b] -> [..., Value]`.
-    Add(FloatResult),
+    Add(ResultWidth),
 
     /// Subtract: `a - b`. Same-scalar rules as [`Add`](Self::Add).
     ///
     /// Stack: `[..., a, b] -> [..., Value]`.
-    Subtract(FloatResult),
+    Subtract(ResultWidth),
 
     /// Multiply: `a * b`. Same-scalar rules as [`Add`](Self::Add).
     ///
     /// Stack: `[..., a, b] -> [..., Value]`.
-    Multiply(FloatResult),
+    Multiply(ResultWidth),
 
     /// Divide: `a / b`, answered by the engine's own rule, which
     /// registration resolved into the [`Quotient`] this carries.
@@ -247,13 +247,13 @@ pub enum Instruction<B: Backend> {
     /// `Value::Null`.
     ///
     /// Stack: `[..., a, b] -> [..., Value]`.
-    Divide(FloatResult, Quotient),
+    Divide(ResultWidth, Quotient),
 
     /// Modulo: `a % b`. `Int % Int -> Int` only (SQL modulo is undefined on
     /// floats). Any other pair, or a zero divisor, yields `Value::Null`.
     ///
     /// Stack: `[..., a, b] -> [..., Value]`.
-    Modulo(FloatResult),
+    Modulo(ResultWidth),
 
     /// Negate: `-a` (unary minus).
     ///
@@ -262,7 +262,7 @@ pub enum Instruction<B: Backend> {
     /// `Value::Null`.
     ///
     /// Stack: `[..., a] -> [..., Value]`.
-    Negate(FloatResult),
+    Negate(ResultWidth),
 
     // Special Operations
     /// `IN (...)`: membership test against a literal set.

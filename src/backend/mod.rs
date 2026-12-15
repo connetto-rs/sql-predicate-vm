@@ -32,14 +32,14 @@ pub use crate::value_cmp::cross_kind_numeric_ordering;
 pub use interval::Interval;
 pub(crate) use scalar_value::jsonb_payloads_equal;
 pub use scalar_value::{
-    at_float4, declared_type_of, declares_fixed_width_text, declares_sixty_four_bit_int,
-    single_column_rule, widen_i64_to_f64, Carried, ColumnCollation, ColumnComparison,
-    ColumnComparisonOf, ComparisonContext, CustomScalars, DeclaredType, DivisionPrecisionIncrement,
-    DivisionRule, FloatOrder, FloatSumOverflow, FloatWidth, GroupKeyEncoder, IntWidth, MeanRule,
+    at_float4, declared_int_width, declared_type_of, declares_fixed_width_text, single_column_rule,
+    widen_i64_to_f64, Carried, ColumnCollation, ColumnComparison, ColumnComparisonOf,
+    ComparisonContext, CustomScalars, DeclaredType, DivisionPrecisionIncrement, DivisionRule,
+    FloatOrder, FloatSumOverflow, FloatWidth, GroupKeyEncoder, IntWidth, MeanRule,
     MySqlCollationPadding, NamedColumnCollation, NoCustom, NoCustomScalars, NullSafeEquality,
-    NumericWidening, ScalarFamily, ScalarKind, ScalarKindOf, SumRule, TextCase, TextOperation,
-    TextResolution, TextRule, TextWidth, TrailingSpaces, Value, ValueKind, ValueKindOf,
-    VarianceSeed,
+    NumericWidening, NumericWidth, ScalarFamily, ScalarKind, ScalarKindOf, SumRule, TextCase,
+    TextOperation, TextResolution, TextRule, TextWidth, TrailingSpaces, Value, ValueKind,
+    ValueKindOf, VarianceSeed,
 };
 pub use scalars_and_backend::{
     Backend, CheckTexts, DecimalQuotientError, JsonDocument, ScalarCore, ScalarDecimal, ScalarKey,

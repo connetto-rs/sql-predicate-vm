@@ -13,9 +13,10 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
 /// The columns of table `t`, in declaration order.
-const COLUMNS: [(&str, &str); 18] = [
+const COLUMNS: [(&str, &str); 19] = [
     ("i", "integer"),
     ("b", "bigint"),
+    ("sm", "smallint"),
     ("n", "numeric"),
     ("r", "real"),
     ("d", "double precision"),
@@ -93,6 +94,30 @@ const CASES: &[Case] = &[
         True,
     ),
     case("i / b = 0", &[("i", "1"), ("b", "2")], True),
+    case("i + 1 > i", &[("i", "2147483647")], Raises("22003")),
+    case("i - 1 < i", &[("i", "-2147483648")], Raises("22003")),
+    case("i * i > 0", &[("i", "65536")], Raises("22003")),
+    case("-i > 0", &[("i", "-2147483648")], Raises("22003")),
+    case("i / -1 > 0", &[("i", "-2147483648")], Raises("22003")),
+    case("i % -1 = 0", &[("i", "-2147483648")], True),
+    case("i * 2 / 2 = i", &[("i", "1073741824")], Raises("22003")),
+    case("i + 2147483648 > i", &[("i", "2147483647")], True),
+    case("i + -2147483648 < 0", &[("i", "0")], True),
+    case("i + -2147483648 < 0", &[("i", "-1")], Raises("22003")),
+    case("i - -2147483648 > 0", &[("i", "0")], Raises("22003")),
+    case("i * i = 4294967296", &[("i", "65536")], Raises("22003")),
+    case("i * b > 0", &[("i", "65536"), ("b", "65536")], True),
+    case("sm + sm > 0", &[("sm", "32767")], Raises("22003")),
+    case("-sm > 0", &[("sm", "-32768")], Raises("22003")),
+    case("sm + 1 > sm", &[("sm", "32767")], True),
+    case("sm * i > 0", &[("sm", "32767"), ("i", "65536")], True),
+    case(
+        "sm * i > 0",
+        &[("sm", "-32768"), ("i", "-65536")],
+        Raises("22003"),
+    ),
+    case("2147483647 + 1 > 0", &[], Raises("22003")),
+    case("2147483647 + 1 > i", &[("i", "0")], Raises("22003")),
     case(
         "b = 9223372036854775807",
         &[("b", "9223372036854775807")],

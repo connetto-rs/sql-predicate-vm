@@ -2,9 +2,10 @@
 
 use super::refusal::{ArithmeticOp, DivisionByZero, EvaluationRefusal, IntegerOverflow};
 use crate::backend::{
-    Backend, DecimalQuotientError, DivisionPrecisionIncrement, ScalarDecimal as _, Value,
+    Backend, DecimalQuotientError, DivisionPrecisionIncrement, IntWidth, NumericWidth,
+    ScalarDecimal as _, Value,
 };
-use crate::bytecode::FloatResult;
+use crate::bytecode::ResultWidth;
 use alloc::string::ToString as _;
 use bigdecimal::{
     num_bigint::{BigInt, Sign},
@@ -36,7 +37,8 @@ fn decimal<B: Backend>(
 }
 
 /// The checked integer arithmetic a backend on the standard `i64` carrier
-/// delegates to, applying `overflow` when the result does not fit.
+/// delegates to, applying `overflow` when the result does not fit `width`,
+/// or 64 bits when `width` is `None`.
 ///
 /// Bounded rather than written for every `Backend`, because `B::Int` and
 /// `B::Float` are associated types with no `checked_add` and no conversion
@@ -51,11 +53,12 @@ pub fn checked_integer_binary<B>(
     operation: ArithmeticOp,
     a: i64,
     b: i64,
+    width: Option<IntWidth>,
 ) -> Result<Value<B>, EvaluationRefusal>
 where
     B: Backend<Int = i64, Float = f64>,
 {
-    let checked = match operation {
+    let computed = match operation {
         ArithmeticOp::Add => a.checked_add(b),
         ArithmeticOp::Subtract => a.checked_sub(b),
         ArithmeticOp::Multiply => a.checked_mul(b),
@@ -72,6 +75,7 @@ where
         // would invent a failure no engine has.
         ArithmeticOp::Modulo => Some(a.wrapping_rem(b)),
     };
+    let checked = computed.filter(|value| width.is_none_or(|width| width.holds(*value)));
     match (checked, overflow) {
         (Some(value), _) => Ok(Value::Int(value)),
         (None, IntegerOverflow::PromotesToFloat) => Ok(Value::Float(promoted(operation, a, b))),
@@ -80,7 +84,7 @@ where
 }
 
 /// Integer unary `-` on the standard `i64` carrier, applying `overflow` when
-/// negating `i64::MIN`.
+/// the negation does not fit `width`.
 ///
 /// # Errors
 ///
@@ -89,11 +93,18 @@ where
 pub fn checked_integer_negate<B>(
     overflow: IntegerOverflow,
     value: i64,
+    width: Option<IntWidth>,
 ) -> Result<Value<B>, EvaluationRefusal>
 where
     B: Backend<Int = i64, Float = f64>,
 {
-    checked_integer_binary(overflow, ArithmeticOp::Negate, value, 0)
+    checked_integer_binary(overflow, ArithmeticOp::Negate, value, 0, width)
+}
+
+/// The integer width of an arithmetic result, `None` for a float or an
+/// undeclared one.
+fn integer_width(width: ResultWidth) -> Option<IntWidth> {
+    width.and_then(NumericWidth::int)
 }
 
 /// The overflowed result computed in `f64`, which is what SQLite carries.
@@ -123,13 +134,15 @@ fn promoted(operation: ArithmeticOp, a: i64, b: i64) -> f64 {
 pub(crate) fn arithmetic_add<B: Backend>(
     a: Value<B>,
     b: Value<B>,
-    width: FloatResult,
+    width: ResultWidth,
 ) -> Result<Value<B>, EvaluationRefusal> {
     if let Some(absent) = absent_binary(&a, &b) {
         return Ok(absent);
     }
     Ok(match (a, b) {
-        (Value::Int(x), Value::Int(y)) => return B::integer_binary(ArithmeticOp::Add, x, y),
+        (Value::Int(x), Value::Int(y)) => {
+            return B::integer_binary(ArithmeticOp::Add, x, y, integer_width(width))
+        }
         (a @ (Value::Int(_) | Value::Float(_)), b @ (Value::Int(_) | Value::Float(_))) => {
             return float_arithmetic::<B>(ArithmeticOp::Add, a, b, width)
         }
@@ -146,13 +159,15 @@ pub(crate) fn arithmetic_add<B: Backend>(
 pub(crate) fn arithmetic_subtract<B: Backend>(
     a: Value<B>,
     b: Value<B>,
-    width: FloatResult,
+    width: ResultWidth,
 ) -> Result<Value<B>, EvaluationRefusal> {
     if let Some(absent) = absent_binary(&a, &b) {
         return Ok(absent);
     }
     Ok(match (a, b) {
-        (Value::Int(x), Value::Int(y)) => return B::integer_binary(ArithmeticOp::Subtract, x, y),
+        (Value::Int(x), Value::Int(y)) => {
+            return B::integer_binary(ArithmeticOp::Subtract, x, y, integer_width(width))
+        }
         (a @ (Value::Int(_) | Value::Float(_)), b @ (Value::Int(_) | Value::Float(_))) => {
             return float_arithmetic::<B>(ArithmeticOp::Subtract, a, b, width)
         }
@@ -171,13 +186,15 @@ pub(crate) fn arithmetic_subtract<B: Backend>(
 pub(crate) fn arithmetic_multiply<B: Backend>(
     a: Value<B>,
     b: Value<B>,
-    width: FloatResult,
+    width: ResultWidth,
 ) -> Result<Value<B>, EvaluationRefusal> {
     if let Some(absent) = absent_binary(&a, &b) {
         return Ok(absent);
     }
     Ok(match (a, b) {
-        (Value::Int(x), Value::Int(y)) => return B::integer_binary(ArithmeticOp::Multiply, x, y),
+        (Value::Int(x), Value::Int(y)) => {
+            return B::integer_binary(ArithmeticOp::Multiply, x, y, integer_width(width))
+        }
         (a @ (Value::Int(_) | Value::Float(_)), b @ (Value::Int(_) | Value::Float(_))) => {
             return float_arithmetic::<B>(ArithmeticOp::Multiply, a, b, width)
         }
@@ -208,7 +225,7 @@ pub(crate) fn arithmetic_divide<B: Backend>(
     a: Value<B>,
     b: Value<B>,
     quotient: crate::bytecode::Quotient,
-    width: FloatResult,
+    width: ResultWidth,
 ) -> Result<Value<B>, EvaluationRefusal> {
     if let Some(absent) = absent_binary(&a, &b) {
         return Ok(absent);
@@ -220,7 +237,7 @@ pub(crate) fn arithmetic_divide<B: Backend>(
             }
             match quotient {
                 crate::bytecode::Quotient::FromTheOperands => {
-                    return B::integer_binary(ArithmeticOp::Divide, x, y)
+                    return B::integer_binary(ArithmeticOp::Divide, x, y, integer_width(width))
                 }
                 crate::bytecode::Quotient::InWordsAt(increment) => {
                     decimal(B::integer_quotient(x, y, increment), ArithmeticOp::Divide)?
@@ -279,7 +296,7 @@ pub(crate) fn arithmetic_modulo<B: Backend>(
             if let Some(null) = zero_divisor::<B, _>(&y, ArithmeticOp::Modulo)? {
                 return Ok(null);
             }
-            B::integer_binary(ArithmeticOp::Modulo, x, y)
+            B::integer_binary(ArithmeticOp::Modulo, x, y, None)
         }
         // Only SQLite's promotion of an overflowed integer reaches a float here.
         (a @ (Value::Int(_) | Value::Float(_)), b @ (Value::Int(_) | Value::Float(_))) => {
@@ -305,14 +322,19 @@ fn float_arithmetic<B: Backend>(
     operation: ArithmeticOp,
     a: Value<B>,
     b: Value<B>,
-    width: FloatResult,
+    width: ResultWidth,
 ) -> Result<Value<B>, EvaluationRefusal> {
     let float = |value: Value<B>| match value {
         Value::Float(float) => Ok(float),
         Value::Int(integer) => widened::<B>(&integer, operation),
         _ => Err(EvaluationRefusal::OperandKinds { operation }),
     };
-    B::float_arithmetic(operation, float(a)?, float(b)?, width)
+    B::float_arithmetic(
+        operation,
+        float(a)?,
+        float(b)?,
+        width.and_then(NumericWidth::float),
+    )
 }
 
 /// An integer operand beside a float, read as this backend's float.
@@ -367,12 +389,15 @@ const fn division_by_zero<B: Backend>(
 ///
 /// The backend's integer overflow, an interval field at its minimum, and
 /// [`EvaluationRefusal::OperandKinds`] for anything else.
-pub(crate) fn arithmetic_negate<B: Backend>(a: Value<B>) -> Result<Value<B>, EvaluationRefusal> {
+pub(crate) fn arithmetic_negate<B: Backend>(
+    a: Value<B>,
+    width: ResultWidth,
+) -> Result<Value<B>, EvaluationRefusal> {
     if a.is_absent() {
         return Ok(a);
     }
     Ok(match a {
-        Value::Int(x) => return B::integer_negate(x),
+        Value::Int(x) => return B::integer_negate(x, integer_width(width)),
         Value::Float(x) => Value::Float(-x),
         Value::Decimal(x) => Value::Decimal(-x),
         a => return super::temporal::negate(&a),

@@ -66,7 +66,7 @@ fn float_result(
     operation: ArithmeticOp,
     left: f64,
     right: f64,
-    width: crate::bytecode::FloatResult,
+    width: Option<super::scalar_value::FloatWidth>,
 ) -> f64 {
     let result = match operation {
         ArithmeticOp::Add => left + right,
@@ -81,6 +81,20 @@ fn float_result(
     } else {
         result
     }
+}
+
+/// A double result where either operand is a float, the width of an engine
+/// that narrows no arithmetic.
+fn double_where_float(
+    left: Option<super::scalar_value::NumericWidth>,
+    right: Option<super::scalar_value::NumericWidth>,
+) -> Option<super::scalar_value::NumericWidth> {
+    use super::scalar_value::{FloatWidth, NumericWidth};
+
+    [left, right]
+        .into_iter()
+        .any(|width| matches!(width, Some(NumericWidth::Float(_))))
+        .then_some(NumericWidth::Float(FloatWidth::Double))
 }
 
 /// Postgres backend marker, parameterised by the server major it targets.
@@ -103,7 +117,7 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
         operation: ArithmeticOp,
         left: f64,
         right: f64,
-        width: crate::bytecode::FloatResult,
+        width: Option<super::scalar_value::FloatWidth>,
     ) -> Result<Value<Self>, EvaluationRefusal> {
         let result = float_result(operation, left, right, width);
         let overflow = result.is_infinite()
@@ -127,18 +141,25 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
     }
 
     /// Measured on 16.11: two float4 operands keep a float4 result, while
-    /// any other pair promotes. `real * 3` has no operator, so an integer
-    /// operand lands in the promoting arm.
-    fn float_arithmetic_width(
-        left: Option<super::scalar_value::FloatWidth>,
-        right: Option<super::scalar_value::FloatWidth>,
-    ) -> Option<super::scalar_value::FloatWidth> {
-        use super::scalar_value::FloatWidth;
+    /// any other pair with a float promotes. `real * 3` has no operator, so
+    /// an integer operand lands in the promoting arm. Measured on 18: two
+    /// integers compute at the wider one's width, `smallint + integer`
+    /// raising past 2147483647.
+    fn arithmetic_width(
+        left: Option<super::scalar_value::NumericWidth>,
+        right: Option<super::scalar_value::NumericWidth>,
+    ) -> Option<super::scalar_value::NumericWidth> {
+        use super::scalar_value::{FloatWidth, NumericWidth};
 
         match (left, right) {
-            (Some(FloatWidth::Single), Some(FloatWidth::Single)) => Some(FloatWidth::Single),
-            (Some(_), _) | (_, Some(_)) => Some(FloatWidth::Double),
-            (None, None) => None,
+            (Some(NumericWidth::Int(left)), Some(NumericWidth::Int(right))) => {
+                Some(NumericWidth::Int(left.max(right)))
+            }
+            (
+                Some(NumericWidth::Float(FloatWidth::Single)),
+                Some(NumericWidth::Float(FloatWidth::Single)),
+            ) => Some(NumericWidth::Float(FloatWidth::Single)),
+            _ => double_where_float(left, right),
         }
     }
 
@@ -159,7 +180,7 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
         };
         super::scalar_value::declared_type_of(
             family,
-            super::scalar_value::declares_sixty_four_bit_int(declared),
+            super::scalar_value::declared_int_width(declared),
             float,
             super::scalar_value::declares_fixed_width_text(declared),
         )
@@ -203,7 +224,7 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
         use super::scalar_value::{DeclaredType, IntWidth, SumRule};
 
         match column {
-            DeclaredType::Int(IntWidth::UpToThirtyTwo) => SumRule::Integer,
+            DeclaredType::Int(IntWidth::Sixteen | IntWidth::ThirtyTwo) => SumRule::Integer,
             DeclaredType::Int(IntWidth::SixtyFour) | DeclaredType::Decimal => SumRule::Decimal {
                 integer_digits: Some(131_072),
             },
@@ -361,17 +382,22 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
         operation: crate::vm::refusal::ArithmeticOp,
         left: i64,
         right: i64,
+        width: Option<super::scalar_value::IntWidth>,
     ) -> Result<Value<Self>, crate::vm::refusal::EvaluationRefusal> {
         crate::vm::arithmetic::checked_integer_binary(
             Self::INTEGER_OVERFLOW,
             operation,
             left,
             right,
+            width,
         )
     }
 
-    fn integer_negate(value: i64) -> Result<Value<Self>, crate::vm::refusal::EvaluationRefusal> {
-        crate::vm::arithmetic::checked_integer_negate(Self::INTEGER_OVERFLOW, value)
+    fn integer_negate(
+        value: i64,
+        width: Option<super::scalar_value::IntWidth>,
+    ) -> Result<Value<Self>, crate::vm::refusal::EvaluationRefusal> {
+        crate::vm::arithmetic::checked_integer_negate(Self::INTEGER_OVERFLOW, value, width)
     }
 
     /// Measured: a float operand puts the comparison at `double precision`
@@ -596,7 +622,7 @@ impl<C: MySqlTableNameCase> Backend for MySql<C> {
         operation: ArithmeticOp,
         left: f64,
         right: f64,
-        width: crate::bytecode::FloatResult,
+        width: Option<super::scalar_value::FloatWidth>,
     ) -> Result<Value<Self>, EvaluationRefusal> {
         let result = float_result(operation, left, right, width);
         if result.is_infinite() {
@@ -607,13 +633,13 @@ impl<C: MySqlTableNameCase> Backend for MySql<C> {
     }
 
     /// Measured on 8.4.11: `FLOAT + FLOAT + FLOAT` answers the double sum,
-    /// so a float4 operand promotes and nothing is held at float4.
-    fn float_arithmetic_width(
-        left: Option<super::scalar_value::FloatWidth>,
-        right: Option<super::scalar_value::FloatWidth>,
-    ) -> Option<super::scalar_value::FloatWidth> {
-        left.or(right)
-            .map(|_| super::scalar_value::FloatWidth::Double)
+    /// so a float4 operand promotes and nothing is held at float4. Every
+    /// integer is computed as a `BIGINT`.
+    fn arithmetic_width(
+        left: Option<super::scalar_value::NumericWidth>,
+        right: Option<super::scalar_value::NumericWidth>,
+    ) -> Option<super::scalar_value::NumericWidth> {
+        double_where_float(left, right)
     }
 
     /// Measured: MySQL's `FLOAT` is float4 and its `DOUBLE` is float8.
@@ -629,7 +655,7 @@ impl<C: MySqlTableNameCase> Backend for MySql<C> {
         };
         super::scalar_value::declared_type_of(
             family,
-            super::scalar_value::declares_sixty_four_bit_int(declared),
+            super::scalar_value::declared_int_width(declared),
             float,
             super::scalar_value::declares_fixed_width_text(declared),
         )
@@ -778,17 +804,22 @@ impl<C: MySqlTableNameCase> Backend for MySql<C> {
         operation: crate::vm::refusal::ArithmeticOp,
         left: i64,
         right: i64,
+        width: Option<super::scalar_value::IntWidth>,
     ) -> Result<Value<Self>, crate::vm::refusal::EvaluationRefusal> {
         crate::vm::arithmetic::checked_integer_binary(
             Self::INTEGER_OVERFLOW,
             operation,
             left,
             right,
+            width,
         )
     }
 
-    fn integer_negate(value: i64) -> Result<Value<Self>, crate::vm::refusal::EvaluationRefusal> {
-        crate::vm::arithmetic::checked_integer_negate(Self::INTEGER_OVERFLOW, value)
+    fn integer_negate(
+        value: i64,
+        width: Option<super::scalar_value::IntWidth>,
+    ) -> Result<Value<Self>, crate::vm::refusal::EvaluationRefusal> {
+        crate::vm::arithmetic::checked_integer_negate(Self::INTEGER_OVERFLOW, value, width)
     }
 
     /// Measured: a float operand puts the comparison at `double precision`
@@ -947,7 +978,7 @@ impl Backend for SQLite {
         operation: ArithmeticOp,
         left: f64,
         right: f64,
-        width: crate::bytecode::FloatResult,
+        width: Option<super::scalar_value::FloatWidth>,
     ) -> Result<Value<Self>, EvaluationRefusal> {
         let result = float_result(operation, left, right, width);
         Ok(if result.is_nan() {
@@ -958,13 +989,12 @@ impl Backend for SQLite {
     }
 
     /// SQLite has one floating type and it is float8, so no result is held
-    /// at float4.
-    fn float_arithmetic_width(
-        left: Option<super::scalar_value::FloatWidth>,
-        right: Option<super::scalar_value::FloatWidth>,
-    ) -> Option<super::scalar_value::FloatWidth> {
-        left.or(right)
-            .map(|_| super::scalar_value::FloatWidth::Double)
+    /// at float4, and one 64-bit integer.
+    fn arithmetic_width(
+        left: Option<super::scalar_value::NumericWidth>,
+        right: Option<super::scalar_value::NumericWidth>,
+    ) -> Option<super::scalar_value::NumericWidth> {
+        double_where_float(left, right)
     }
 
     /// SQLite has one floating type, `REAL`, and it is float8. Its
@@ -1077,17 +1107,22 @@ impl Backend for SQLite {
         operation: crate::vm::refusal::ArithmeticOp,
         left: i64,
         right: i64,
+        width: Option<super::scalar_value::IntWidth>,
     ) -> Result<Value<Self>, crate::vm::refusal::EvaluationRefusal> {
         crate::vm::arithmetic::checked_integer_binary(
             Self::INTEGER_OVERFLOW,
             operation,
             left,
             right,
+            width,
         )
     }
 
-    fn integer_negate(value: i64) -> Result<Value<Self>, crate::vm::refusal::EvaluationRefusal> {
-        crate::vm::arithmetic::checked_integer_negate(Self::INTEGER_OVERFLOW, value)
+    fn integer_negate(
+        value: i64,
+        width: Option<super::scalar_value::IntWidth>,
+    ) -> Result<Value<Self>, crate::vm::refusal::EvaluationRefusal> {
+        crate::vm::arithmetic::checked_integer_negate(Self::INTEGER_OVERFLOW, value, width)
     }
 
     /// SQLite compares an integer against a real without rounding either,

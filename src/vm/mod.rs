@@ -36,7 +36,7 @@ pub mod refusal;
 mod temporal;
 
 use crate::backend::{Backend, ComparisonContext, Value};
-use crate::bytecode::{ComparisonRef, FloatResult};
+use crate::bytecode::{ComparisonRef, ResultWidth};
 use crate::value_cmp::{compare_ordered_values, values_equal};
 use crate::{BytecodeProgram, Instruction, Row, Tri};
 use alloc::{borrow::Cow, vec::Vec};
@@ -46,9 +46,6 @@ use arithmetic::{
 };
 pub use possible::Possible;
 use refusal::{DanglingEscape, EvaluationRefusal};
-
-/// One fallible unary arithmetic operation, as the VM dispatches it.
-type FallibleUnaryOp<B> = fn(Value<B>) -> Result<Value<B>, EvaluationRefusal>;
 
 /// VM evaluation error, `E` being why the row could not lend a cell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -612,7 +609,8 @@ impl<B: Backend> Vm<B> {
             }
 
             Instruction::Negate(width) => {
-                self.execute_unary_value_op(src, arithmetic_negate::<B>, *width)?;
+                let width = *width;
+                self.execute_unary_value_op(src, |a| arithmetic_negate::<B>(a, width), width)?;
             }
 
             // Jumps are handled in eval() before execute() is called.
@@ -638,7 +636,7 @@ impl<B: Backend> Vm<B> {
         &mut self,
         src: &Operands<'_, B, R>,
         op: impl FnOnce(Value<B>, Value<B>) -> Result<Value<B>, EvaluationRefusal>,
-        width: FloatResult,
+        width: ResultWidth,
     ) -> Result<(), VmError<R::Error>> {
         let b = self.pop_owned(src)?;
         let a = self.pop_owned(src)?;
@@ -652,8 +650,8 @@ impl<B: Backend> Vm<B> {
     fn execute_unary_value_op<R: Row<B> + ?Sized>(
         &mut self,
         src: &Operands<'_, B, R>,
-        op: FallibleUnaryOp<B>,
-        width: FloatResult,
+        op: impl FnOnce(Value<B>) -> Result<Value<B>, EvaluationRefusal>,
+        width: ResultWidth,
     ) -> Result<(), VmError<R::Error>> {
         let a = self.pop_owned(src)?;
         let value = op(a).map_err(VmError::Refused)?;
@@ -971,11 +969,12 @@ const fn worth_referring<B: Backend>(value: &Value<B>) -> bool {
 ///
 /// The narrowing itself is the backend's, because only it knows whether its
 /// float carrier can be put on the float4 grid.
-fn hold_float_at<B: Backend>(value: Value<B>, width: FloatResult) -> Value<B> {
+fn hold_float_at<B: Backend>(value: Value<B>, width: ResultWidth) -> Value<B> {
     match (value, width) {
-        (Value::Float(float), Some(crate::backend::FloatWidth::Single)) => {
-            Value::Float(B::hold_float_at_single(float))
-        }
+        (
+            Value::Float(float),
+            Some(crate::backend::NumericWidth::Float(crate::backend::FloatWidth::Single)),
+        ) => Value::Float(B::hold_float_at_single(float)),
         (value, _) => value,
     }
 }

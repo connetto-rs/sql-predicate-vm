@@ -3,7 +3,8 @@
 use super::{normalize, shape, term_columns, CompiledTerm};
 use super::{Compiling, MAX_TERMS_PER_FILTER};
 use crate::backend::{Backend, NullSafeEquality, ScalarFamily, Value, ValueKindOf};
-use crate::bytecode::{ComparisonRef, FloatResult};
+use crate::backend::{IntWidth, NumericWidth};
+use crate::bytecode::{ComparisonRef, ResultWidth};
 use crate::literals::{coalesce_arguments, resolve_column_ref, value_column, SqlLiteralParse};
 use crate::{BytecodeProgram, Instruction, Tri};
 use crate::{CompileError, TableId};
@@ -431,34 +432,43 @@ fn canonicalize_term_slots<B: Backend>(
     Ok(sorted)
 }
 
-/// The width an expression's float result is held at, or `None` when it is
-/// not float arithmetic.
+/// The width an expression's numeric result is computed at, or `None` when
+/// its operands declare none.
 ///
-/// Resolved bottom-up from the columns the expression names, because the
-/// engines decide it per operation rather than per operand: measured,
-/// PostgreSQL computes `real + real` in float4 and promotes `real * 3` to
-/// double precision. A literal carries no declared width and so lands in
-/// the promoting arm, which is what the server does with `3`.
+/// Resolved bottom-up from the columns and integer literals the expression
+/// names, because the engines decide it per operation rather than per
+/// operand: measured, PostgreSQL computes `real + real` in float4 and
+/// promotes `real * 3` to double precision, and computes `integer + 1` in
+/// 32 bits.
 ///
 /// Stops at [`shape::MAX_EXPR_DEPTH`], the ceiling compilation itself
 /// refuses past.
-fn float_result_width<B: Backend, DB: DatabaseLike>(
+fn result_width<B: Backend, DB: DatabaseLike>(
     expr: &Expr,
     table_id: TableId,
     database: &DB,
     depth: usize,
-) -> FloatResult {
+) -> ResultWidth {
     if let Some(column) = resolve_column_ref::<B, DB>(value_column(expr), table_id, database) {
         return crate::catalog::column_comparison::<B, DB>(database, table_id, column)
             .and_then(|facts| facts.kind.declared_type())
-            .and_then(crate::backend::DeclaredType::float_width);
+            .and_then(crate::backend::DeclaredType::numeric_width);
     }
     if depth >= shape::MAX_EXPR_DEPTH {
         return None;
     }
     match expr {
+        Expr::Value(_) => integer_literal_width::<B>(number_digits(expr)?, false),
+        // PostgreSQL reads a negated literal as one constant, measured on
+        // 18: `integer + -2147483648` is computed in 32 bits.
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr: inner,
+        } if number_digits(inner).is_some() => {
+            integer_literal_width::<B>(number_digits(inner)?, true)
+        }
         Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => {
-            float_result_width::<B, DB>(inner, table_id, database, depth + 1)
+            result_width::<B, DB>(inner, table_id, database, depth + 1)
         }
         Expr::BinaryOp {
             left,
@@ -469,12 +479,41 @@ fn float_result_width<B: Backend, DB: DatabaseLike>(
                 | BinaryOperator::Divide
                 | BinaryOperator::Modulo,
             right,
-        } => B::float_arithmetic_width(
-            float_result_width::<B, DB>(left, table_id, database, depth + 1),
-            float_result_width::<B, DB>(right, table_id, database, depth + 1),
+        } => B::arithmetic_width(
+            result_width::<B, DB>(left, table_id, database, depth + 1),
+            result_width::<B, DB>(right, table_id, database, depth + 1),
         ),
         _ => None,
     }
+}
+
+/// The digits of a numeric literal, or `None` for anything else.
+fn number_digits(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Value(ValueWithSpan {
+            value: SqlValue::Number(digits, _),
+            ..
+        }) => Some(digits),
+        _ => None,
+    }
+}
+
+/// The width an integer literal is typed at, `negated` when a unary minus
+/// precedes it, or `None` when this backend reads it as no integer.
+///
+/// Measured on PostgreSQL 18: a literal in `integer`'s range is an
+/// `integer`, and a wider one a `bigint`.
+fn integer_literal_width<B: Backend>(digits: &str, negated: bool) -> ResultWidth {
+    if B::numeric_literal_family(digits) != ScalarFamily::Int {
+        return None;
+    }
+    let value = sql_values::parse_i64(digits)?;
+    let value = if negated { value.checked_neg()? } else { value };
+    Some(NumericWidth::Int(if IntWidth::ThirtyTwo.holds(value) {
+        IntWidth::ThirtyTwo
+    } else {
+        IntWidth::SixtyFour
+    }))
 }
 
 /// Recursive helper for expression compilation.
@@ -611,10 +650,7 @@ where
                             depth + 1,
                             plan.right.into(),
                         )?;
-                        let width = B::float_arithmetic_width(
-                            float_result_width::<B, DB>(left, table_id, database, depth),
-                            float_result_width::<B, DB>(right, table_id, database, depth),
-                        );
+                        let width = result_width::<B, DB>(expr, table_id, database, depth);
                         let instruction = match op {
                             BinaryOperator::Plus => Instruction::Add(width),
                             BinaryOperator::Minus => Instruction::Subtract(width),
@@ -743,10 +779,7 @@ where
                             refuse_mixed_arithmetic::<B, DB>(
                                 op, left, right, table_id, database, depth,
                             )?;
-                            let width = B::float_arithmetic_width(
-                                float_result_width::<B, DB>(left, table_id, database, depth),
-                                float_result_width::<B, DB>(right, table_id, database, depth),
-                            );
+                            let width = result_width::<B, DB>(expr, table_id, database, depth);
                             let instruction = match op {
                                 BinaryOperator::Plus => Instruction::Add(width),
                                 BinaryOperator::Minus => Instruction::Subtract(width),
@@ -1078,8 +1111,8 @@ where
                     ) {
                         refuse_non_numeric_operand::<B, DB>(inner, table_id, database, depth)?;
                     }
-                    out.push(Instruction::Negate(float_result_width::<B, DB>(
-                        expr, table_id, database, depth,
+                    out.push(Instruction::Negate(result_width::<B, DB>(
+                        inner, table_id, database, depth,
                     )));
                 }
                 _ => {

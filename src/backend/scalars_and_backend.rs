@@ -462,20 +462,22 @@ pub trait Backend: 'static {
     /// operands, would read two different SQLite `CHECK`s as one.
     const CHECK_TEXTS: CheckTexts;
 
-    /// The width an arithmetic result is held at, given each operand's
-    /// width, or `None` when the operation is not on floats.
+    /// The width an arithmetic result is computed at, given each operand's
+    /// width, or `None` when this engine computes it at no declared width.
     ///
     /// Required rather than defaulted, because the engines disagree.
     /// Measured on PostgreSQL 16.11: `real + real + real` is computed in
     /// float4 and answers `0.3`, while `real * 3` has no operator and
-    /// promotes, answering the double product. Measured on MySQL 8.4.11:
+    /// promotes, answering the double product. Measured on PostgreSQL 18:
+    /// `integer + integer` raises past 2147483647. Measured on MySQL 8.4.11:
     /// `FLOAT + FLOAT + FLOAT` answers the double sum, so MySQL narrows
-    /// nothing, and SQLite has no float4 column to narrow.
+    /// nothing, and SQLite has no float4 column to narrow. Neither has a
+    /// narrower integer arithmetic than 64 bits.
     #[must_use]
-    fn float_arithmetic_width(
-        left: Option<super::scalar_value::FloatWidth>,
-        right: Option<super::scalar_value::FloatWidth>,
-    ) -> Option<super::scalar_value::FloatWidth>
+    fn arithmetic_width(
+        left: Option<super::scalar_value::NumericWidth>,
+        right: Option<super::scalar_value::NumericWidth>,
+    ) -> Option<super::scalar_value::NumericWidth>
     where
         Self: Sized;
 
@@ -484,7 +486,7 @@ pub trait Backend: 'static {
     ///
     /// Required rather than defaulted, and deliberately so: a default of
     /// "unchanged" lets this and
-    /// [`Backend::float_arithmetic_width`](Backend::float_arithmetic_width)
+    /// [`Backend::arithmetic_width`](Backend::arithmetic_width)
     /// disagree in silence, so a backend could resolve a float4 result and
     /// then not hold it at float4. A backend on the standard carrier
     /// delegates to [`crate::backend::at_float4`]; one whose float is not
@@ -512,7 +514,7 @@ pub trait Backend: 'static {
         operation: crate::vm::refusal::ArithmeticOp,
         left: Self::Float,
         right: Self::Float,
-        width: crate::bytecode::FloatResult,
+        width: Option<super::scalar_value::FloatWidth>,
     ) -> Result<Value<Self>, crate::vm::refusal::EvaluationRefusal>
     where
         Self: Sized;
@@ -788,7 +790,8 @@ pub trait Backend: 'static {
         Self: Sized;
 
     /// Integer `+`, `-` or `*` as this backend answers it, under
-    /// [`Backend::INTEGER_OVERFLOW`] when the result does not fit.
+    /// [`Backend::INTEGER_OVERFLOW`] when the result does not fit `width`,
+    /// or this backend's integer when `width` is `None`.
     ///
     /// Required, and per backend, because `Self::Int` is an associated type
     /// with no `checked_add`. A backend on the standard `i64` carrier
@@ -802,6 +805,7 @@ pub trait Backend: 'static {
         operation: crate::vm::refusal::ArithmeticOp,
         left: Self::Int,
         right: Self::Int,
+        width: Option<super::scalar_value::IntWidth>,
     ) -> Result<Value<Self>, crate::vm::refusal::EvaluationRefusal>
     where
         Self: Sized;
@@ -813,6 +817,7 @@ pub trait Backend: 'static {
     /// The failure this backend's engine raises.
     fn integer_negate(
         value: Self::Int,
+        width: Option<super::scalar_value::IntWidth>,
     ) -> Result<Value<Self>, crate::vm::refusal::EvaluationRefusal>
     where
         Self: Sized;

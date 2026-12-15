@@ -49,7 +49,8 @@ pub fn cell_value<V: PgVersion + 'static>(
         }
         DeclaredType::Json => return Err(unmodelled),
         DeclaredType::Bool => BuiltinType::Boolean,
-        DeclaredType::Int(IntWidth::UpToThirtyTwo) => BuiltinType::Integer,
+        DeclaredType::Int(IntWidth::Sixteen) => BuiltinType::Smallint,
+        DeclaredType::Int(IntWidth::ThirtyTwo) => BuiltinType::Integer,
         DeclaredType::Int(IntWidth::SixtyFour) => BuiltinType::Bigint,
         DeclaredType::Float(FloatWidth::Single) => BuiltinType::Real,
         DeclaredType::Float(FloatWidth::Double) => BuiltinType::DoublePrecision,
@@ -68,6 +69,7 @@ pub fn cell_value<V: PgVersion + 'static>(
         .map_err(|error| error.sqlstate().map_or(unmodelled, CellValueError::Refused))?;
     Ok(match value {
         CastValue::Boolean(flag) => Value::Bool(flag),
+        CastValue::Smallint(number) => Value::Int(i64::from(number)),
         CastValue::Integer(number) => Value::Int(i64::from(number)),
         CastValue::Bigint(number) => Value::Int(number),
         CastValue::Float4(number) => Value::Float(f64::from(number.value())),
@@ -254,11 +256,16 @@ mod tests {
 
         let date = NaiveDate::from_ymd_opt(2026, 12, 15).expect("a date");
         let time = date.and_hms_milli_opt(13, 45, 0, 500).expect("a time");
-        let cases: [(&str, DeclaredType, Value<Postgres>); 17] = [
+        let cases: [(&str, DeclaredType, Value<Postgres>); 18] = [
             ("t", DeclaredType::Bool, Value::Bool(true)),
             (
+                "-32768",
+                DeclaredType::Int(IntWidth::Sixteen),
+                Value::Int(-32_768),
+            ),
+            (
                 "-2147483648",
-                DeclaredType::Int(IntWidth::UpToThirtyTwo),
+                DeclaredType::Int(IntWidth::ThirtyTwo),
                 Value::Int(-2_147_483_648),
             ),
             (
@@ -372,10 +379,14 @@ mod tests {
             Err(CellValueError::Refused(sqlstate)) => sqlstate,
             other => panic!("{text} as {declared:?} read as {other:?}"),
         };
-        let thirty_two = DeclaredType::Int(IntWidth::UpToThirtyTwo);
+        let thirty_two = DeclaredType::Int(IntWidth::ThirtyTwo);
         assert_eq!(refused("abc", thirty_two), pg::INVALID_TEXT_REPRESENTATION);
         assert_eq!(
             refused("99999999999", thirty_two),
+            pg::NUMERIC_VALUE_OUT_OF_RANGE
+        );
+        assert_eq!(
+            refused("32768", DeclaredType::Int(IntWidth::Sixteen)),
             pg::NUMERIC_VALUE_OUT_OF_RANGE
         );
         assert_eq!(

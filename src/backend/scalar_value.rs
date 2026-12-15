@@ -56,16 +56,66 @@ pub enum FloatWidth {
 /// 16.15: `sum(smallint)` and `sum(int)` are `bigint`, so an exact total
 /// fits a 64-bit integer and overflows past it, while `sum(bigint)` is
 /// `numeric`, which has no 64-bit boundary at all. MySQL sums every width
-/// into a decimal and SQLite has one 64-bit integer, so only one engine
-/// reads this, and it reads it for every integer column.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// into a decimal and SQLite has one 64-bit integer.
+///
+/// It also decides where PostgreSQL arithmetic overflows. Measured on
+/// PostgreSQL 18: `smallint + smallint` raises past 32767 and
+/// `integer + integer` past 2147483647, while MySQL computes every integer
+/// in 64 bits.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum IntWidth {
-    /// `smallint`, `integer`, and every narrower spelling: at most 32
-    /// bits, so a wider accumulator can hold any total of them exactly.
-    UpToThirtyTwo,
-    /// `bigint`: 64 bits, so no fixed-width integer accumulator can
-    /// promise to hold a total of them.
+    /// `smallint`, `int2`.
+    Sixteen,
+    /// `integer`, and MySQL's narrower `TINYINT` and `MEDIUMINT`.
+    ThirtyTwo,
+    /// `bigint`, `int8`.
     SixtyFour,
+}
+
+impl IntWidth {
+    /// Whether `value` is in this width's range.
+    #[must_use]
+    pub fn holds(self, value: i64) -> bool {
+        match self {
+            Self::Sixteen => i16::try_from(value).is_ok(),
+            Self::ThirtyTwo => i32::try_from(value).is_ok(),
+            Self::SixtyFour => true,
+        }
+    }
+}
+
+/// The width a numeric type fixes, integer or float.
+///
+/// What an arithmetic expression is computed at, resolved at compile time
+/// from its operands' declared types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum NumericWidth {
+    /// An integer of this width.
+    Int(IntWidth),
+    /// A float of this width.
+    Float(FloatWidth),
+}
+
+impl NumericWidth {
+    /// The float width, or `None` for an integer.
+    #[must_use]
+    pub const fn float(self) -> Option<FloatWidth> {
+        match self {
+            Self::Float(width) => Some(width),
+            Self::Int(_) => None,
+        }
+    }
+
+    /// The integer width, or `None` for a float.
+    #[must_use]
+    pub const fn int(self) -> Option<IntWidth> {
+        match self {
+            Self::Int(width) => Some(width),
+            Self::Float(_) => None,
+        }
+    }
 }
 
 /// Whether a declared character type is fixed width.
@@ -146,11 +196,13 @@ impl DeclaredType {
         }
     }
 
-    /// The float width this type fixes, or `None` when it is not a float.
+    /// The numeric width this type fixes, or `None` when it is neither an
+    /// integer nor a float.
     #[must_use]
-    pub const fn float_width(self) -> Option<FloatWidth> {
+    pub const fn numeric_width(self) -> Option<NumericWidth> {
         match self {
-            Self::Float(width) => Some(width),
+            Self::Int(width) => Some(NumericWidth::Int(width)),
+            Self::Float(width) => Some(NumericWidth::Float(width)),
             _ => None,
         }
     }
@@ -172,21 +224,22 @@ impl DeclaredType {
     }
 }
 
-/// Whether a declared integer type is 64 bits wide.
+/// The width a declared integer type fixes.
 ///
 /// Shared because the spelling is nearly the same everywhere: PostgreSQL
-/// writes `bigint`/`int8`, MySQL `bigint`, and SQLite calls its one
-/// 64-bit integer `INTEGER`, which each backend resolves for itself.
+/// writes `bigint`/`int8` and `smallint`/`int2`, MySQL `BIGINT` and
+/// `SMALLINT`, and SQLite calls its one 64-bit integer `INTEGER`, which
+/// each backend resolves for itself.
 #[must_use]
-pub fn declares_sixty_four_bit_int(declared_type: &str) -> IntWidth {
+pub fn declared_int_width(declared_type: &str) -> IntWidth {
     let declared = declared_type.trim();
-    if ["bigint", "int8", "bigserial", "serial8"]
-        .iter()
-        .any(|name| declared.eq_ignore_ascii_case(name))
-    {
+    let named = |names: [&str; 4]| names.iter().any(|name| declared.eq_ignore_ascii_case(name));
+    if named(["bigint", "int8", "bigserial", "serial8"]) {
         IntWidth::SixtyFour
+    } else if named(["smallint", "int2", "smallserial", "serial2"]) {
+        IntWidth::Sixteen
     } else {
-        IntWidth::UpToThirtyTwo
+        IntWidth::ThirtyTwo
     }
 }
 
@@ -313,7 +366,8 @@ mod declared_type_serde {
             DeclaredType::Jsonb => 12,
             DeclaredType::Float(FloatWidth::Single) => 13,
             DeclaredType::Text(TextWidth::Fixed) => 14,
-            DeclaredType::Int(IntWidth::UpToThirtyTwo) => 15,
+            DeclaredType::Int(IntWidth::ThirtyTwo) => 15,
+            DeclaredType::Int(IntWidth::Sixteen) => 18,
             DeclaredType::Interval => 16,
             DeclaredType::Enum => 17,
         }
@@ -336,7 +390,8 @@ mod declared_type_serde {
             12 => DeclaredType::Jsonb,
             13 => DeclaredType::Float(FloatWidth::Single),
             14 => DeclaredType::Text(TextWidth::Fixed),
-            15 => DeclaredType::Int(IntWidth::UpToThirtyTwo),
+            15 => DeclaredType::Int(IntWidth::ThirtyTwo),
+            18 => DeclaredType::Int(IntWidth::Sixteen),
             16 => DeclaredType::Interval,
             17 => DeclaredType::Enum,
             _ => return None,
@@ -437,10 +492,6 @@ mod scalar_kind_serde_tests {
     /// the only way to keep that true is for every tag to be named here:
     /// a new variant then fails to compile this list rather than
     /// silently taking whatever number the match arm gives it.
-    ///
-    /// A review found `Int(UpToThirtyTwo)` untested and reported
-    /// `Int(SixtyFour)` as covered. Neither was: the list held four of
-    /// the sixteen.
     #[test]
     fn refined_types_have_their_own_stable_tags() {
         use super::{DeclaredType, FloatWidth, IntWidth, TextWidth};
@@ -461,9 +512,10 @@ mod scalar_kind_serde_tests {
             (12, DeclaredType::Jsonb),
             (13, DeclaredType::Float(FloatWidth::Single)),
             (14, DeclaredType::Text(TextWidth::Fixed)),
-            (15, DeclaredType::Int(IntWidth::UpToThirtyTwo)),
+            (15, DeclaredType::Int(IntWidth::ThirtyTwo)),
             (16, DeclaredType::Interval),
             (17, DeclaredType::Enum),
+            (18, DeclaredType::Int(IntWidth::Sixteen)),
         ] {
             let stored = ScalarKind::<TestCustom>::Builtin(kind);
             let encoded = postcard::to_allocvec(&stored).unwrap();
@@ -477,7 +529,7 @@ mod scalar_kind_serde_tests {
 
     #[test]
     fn scalar_kind_rejects_an_unknown_builtin_tag() {
-        assert!(postcard::from_bytes::<ScalarKind<TestCustom>>(&[0, 18]).is_err());
+        assert!(postcard::from_bytes::<ScalarKind<TestCustom>>(&[0, 19]).is_err());
     }
 
     /// An interval names the interval kind, and the exact group value of a
