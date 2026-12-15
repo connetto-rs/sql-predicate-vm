@@ -138,6 +138,12 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> SqlLiteralParse for Postg
             _ => None,
         })
     }
+
+    fn typed_constant(
+        constant: &sqlparser::ast::Expr,
+    ) -> Result<super::TypedConstant<Self>, CompileError> {
+        super::typed_constant::postgres::<V>(constant)
+    }
 }
 
 /// A quoted literal as PostgreSQL's input function for `family` reads it, at
