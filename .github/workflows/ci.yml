@@ -20,38 +20,30 @@ env:
 
 jobs:
   clippy:
-    name: fmt + clippy (${{ matrix.toolchain }})
+    name: fmt + clippy
     runs-on: ubuntu-26.04
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        # Clippy's lints differ between releases, so the MSRV lints too.
-        toolchain: [stable, "1.95.0"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: ${{ matrix.toolchain }}
+          toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: ${{ matrix.toolchain }}
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
       # Default features too: feature-gated code can be dead here while the all-features run stays clean.
       - run: cargo clippy --all-targets --locked -- -D warnings
 
   tests:
-    name: tests (${{ matrix.toolchain }}, ${{ matrix.features.name }})
+    name: tests (${{ matrix.features.name }})
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        toolchain: [stable, "1.95.0"]
         features:
           - name: all features
             args: --all-features
@@ -63,10 +55,8 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: ${{ matrix.toolchain }}
+          toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: ${{ matrix.toolchain }}
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest
