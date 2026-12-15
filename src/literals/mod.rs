@@ -60,6 +60,25 @@ pub trait SqlLiteralParse: Backend + Sized {
         sql: &SqlValue,
         target: ValueKindOf<Self>,
     ) -> Result<Value<Self>, CompileError>;
+
+    /// [`SqlLiteralParse::parse_literal`] for a literal beside an expression
+    /// of width `beside`, which an engine typing a quoted literal as its
+    /// neighbour reads it at.
+    ///
+    /// Defaulted to ignore the width, as MySQL and SQLite read a quoted
+    /// number at double precision whatever it is compared with.
+    ///
+    /// # Errors
+    ///
+    /// As [`SqlLiteralParse::parse_literal`].
+    fn parse_literal_beside(
+        sql: &SqlValue,
+        target: ValueKindOf<Self>,
+        beside: crate::bytecode::ResultWidth,
+    ) -> Result<Value<Self>, CompileError> {
+        let _ = beside;
+        Self::parse_literal(sql, target)
+    }
 }
 
 /// Parse a literal targeting a custom type: read it at the type's carrier
@@ -298,6 +317,31 @@ mod tests {
         assert!(matches!(
             <MySql as SqlLiteralParse>::parse_literal(&time, ScalarFamily::Time.into()),
             Ok(Value::Time(_))
+        ));
+    }
+
+    /// Measured on PostgreSQL 18: `sm = '70000'` raises `smallint out of
+    /// range`, while the same text beside an `integer` is read.
+    #[test]
+    fn quoted_integer_reads_at_the_width_beside_it() {
+        use crate::backend::{IntWidth, NumericWidth};
+
+        let text = SqlValue::SingleQuotedString("70000".to_string());
+        let beside = |width: Option<IntWidth>| {
+            Postgres::<Pg18>::parse_literal_beside(
+                &text,
+                ScalarFamily::Int.into(),
+                width.map(NumericWidth::Int),
+            )
+        };
+        assert!(matches!(
+            beside(Some(IntWidth::Sixteen)),
+            Err(CompileError::TypeError(_))
+        ));
+        assert_eq!(beside(Some(IntWidth::ThirtyTwo)), Ok(Value::Int(70_000)));
+        assert!(matches!(
+            beside(None),
+            Err(CompileError::NotServedInProcess(_))
         ));
     }
 

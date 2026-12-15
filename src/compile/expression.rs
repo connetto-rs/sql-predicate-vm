@@ -531,13 +531,49 @@ fn integer_literal_width<B: Backend>(digits: &str, negated: bool) -> ResultWidth
     }))
 }
 
+/// What a literal leaf is read at.
+///
+/// The kind the expression beside it names, and that expression's width,
+/// which an engine typing a literal as its neighbour reads it at: measured on
+/// PostgreSQL 18, `r = '0.1'` reads the literal as a `real`.
+struct LiteralTarget<B: Backend> {
+    kind: ValueKindOf<B>,
+    beside: ResultWidth,
+}
+
+impl<B: Backend> Clone for LiteralTarget<B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B: Backend> Copy for LiteralTarget<B> {}
+
+impl<B: Backend> LiteralTarget<B> {
+    /// `kind`, beside an expression of width `beside`.
+    const fn beside(kind: ValueKindOf<B>, beside: ResultWidth) -> Self {
+        Self { kind, beside }
+    }
+}
+
+impl<B: Backend> From<ValueKindOf<B>> for LiteralTarget<B> {
+    fn from(kind: ValueKindOf<B>) -> Self {
+        Self::beside(kind, None)
+    }
+}
+
+impl<B: Backend> From<ScalarFamily> for LiteralTarget<B> {
+    fn from(family: ScalarFamily) -> Self {
+        Self::beside(family.into(), None)
+    }
+}
+
 /// Recursive helper for expression compilation.
 ///
 /// Compiles an expression to leave its result on top of stack. The
-/// `target_kind` argument names the [`crate::backend::ValueKind`] a standalone literal
-/// leaf should coerce to; comparison / arithmetic / IN / BETWEEN /
-/// LIKE arms override this per-child by peeking at whichever sibling is
-/// a column reference.
+/// `target` argument names what a standalone literal leaf is read at;
+/// comparison / arithmetic / IN / BETWEEN / LIKE arms override it per
+/// child by peeking at the sibling.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn compile_expr_recursive<B, DB>(
     expr: &Expr,
@@ -545,7 +581,7 @@ fn compile_expr_recursive<B, DB>(
     database: &DB,
     out: &mut Compiling<B>,
     depth: usize,
-    target_kind: ValueKindOf<B>,
+    target: LiteralTarget<B>,
 ) -> Result<(), CompileError>
 where
     B: Backend + SqlLiteralParse,
@@ -692,7 +728,7 @@ where
                             op,
                             left,
                             right,
-                            target_kind,
+                            target.kind,
                             table_id,
                             database,
                             depth,
@@ -700,13 +736,15 @@ where
                     } else {
                         comparison_target::<B, DB>(left, right, table_id, database, depth)?
                     };
+                    let width =
+                        |side: &Expr| result_width::<B, DB>(side, table_id, database, depth);
                     compile_expr_recursive::<B, DB>(
                         left,
                         table_id,
                         database,
                         out,
                         depth + 1,
-                        child_target,
+                        LiteralTarget::beside(child_target, width(right)),
                     )?;
                     compile_expr_recursive::<B, DB>(
                         right,
@@ -714,7 +752,7 @@ where
                         database,
                         out,
                         depth + 1,
-                        child_target,
+                        LiteralTarget::beside(child_target, width(left)),
                     )?;
 
                     // Interned inside the comparison arms only: an
@@ -850,13 +888,13 @@ where
 
         // Literals
         Expr::Value(val) => {
-            let value = B::parse_literal(&val.value, target_kind)?;
+            let value = B::parse_literal_beside(&val.value, target.kind, target.beside)?;
             out.push(Instruction::PushLiteral(value));
         }
 
         // PostgreSQL's typed interval literal, read where an interval is.
         Expr::Interval(interval) => {
-            if !B::HAS_INTERVAL || target_kind != ScalarFamily::Interval.into() {
+            if !B::HAS_INTERVAL || target.kind != ScalarFamily::Interval.into() {
                 return Err(unsupported_expression(expr));
             }
             let value = crate::literals::interval_literal(interval)?;
@@ -895,13 +933,25 @@ where
             refuse_condition_operand(expr)?;
             let list_target = tested_side_kind::<B, DB>(expr, table_id, database, depth, "IN")?;
 
-            compile_expr_recursive::<B, DB>(expr, table_id, database, out, depth + 1, list_target)?;
+            compile_expr_recursive::<B, DB>(
+                expr,
+                table_id,
+                database,
+                out,
+                depth + 1,
+                list_target.into(),
+            )?;
 
+            let tested_width = result_width::<B, DB>(expr, table_id, database, depth);
             let mut literals: Vec<Value<B>> = Vec::with_capacity(list.len());
             for item in list {
                 refuse_literal_foreign_to_coalesce::<B, DB>(expr, item, table_id, database)?;
                 match item {
-                    Expr::Value(val) => literals.push(B::parse_literal(&val.value, list_target)?),
+                    Expr::Value(val) => literals.push(B::parse_literal_beside(
+                        &val.value,
+                        list_target,
+                        tested_width,
+                    )?),
                     Expr::Interval(interval)
                         if B::HAS_INTERVAL && list_target == ScalarFamily::Interval.into() =>
                     {
@@ -1028,16 +1078,20 @@ where
                 database,
                 out,
                 depth + 1,
-                range_target,
+                range_target.into(),
             )?;
-            compile_expr_recursive::<B, DB>(low, table_id, database, out, depth + 1, range_target)?;
+            let bound_target = LiteralTarget::beside(
+                range_target,
+                result_width::<B, DB>(expr, table_id, database, depth),
+            );
+            compile_expr_recursive::<B, DB>(low, table_id, database, out, depth + 1, bound_target)?;
             compile_expr_recursive::<B, DB>(
                 high,
                 table_id,
                 database,
                 out,
                 depth + 1,
-                range_target,
+                bound_target,
             )?;
 
             // Two ordered comparisons, and each resolves its own rule.
@@ -1101,14 +1155,7 @@ where
                 return Err(negated_caller_refusal());
             }
 
-            compile_expr_recursive::<B, DB>(
-                inner,
-                table_id,
-                database,
-                out,
-                depth + 1,
-                target_kind,
-            )?;
+            compile_expr_recursive::<B, DB>(inner, table_id, database, out, depth + 1, target)?;
 
             match op {
                 UnaryOperator::Not => {
@@ -1216,14 +1263,7 @@ where
 
         // Nested Expressions (parentheses)
         Expr::Nested(inner) => {
-            compile_expr_recursive::<B, DB>(
-                inner,
-                table_id,
-                database,
-                out,
-                depth + 1,
-                target_kind,
-            )?;
+            compile_expr_recursive::<B, DB>(inner, table_id, database, out, depth + 1, target)?;
         }
 
         // `= ANY(<call>)` is a caller comparison over a set or nothing SubQL runs.
@@ -1645,7 +1685,14 @@ where
     let target =
         column_scalar_of::<B, DB>(expr, table_id, database).unwrap_or_else(|| family.into());
     for argument in &arguments {
-        compile_expr_recursive::<B, DB>(argument, table_id, database, out, depth + 1, target)?;
+        compile_expr_recursive::<B, DB>(
+            argument,
+            table_id,
+            database,
+            out,
+            depth + 1,
+            target.into(),
+        )?;
     }
     let count = u16::try_from(arguments.len())
         .map_err(|_| coalesce_refusal("it has more arguments than a program counts"))?;
@@ -1878,8 +1925,16 @@ where
     refuse_condition_operand(right)?;
     refuse_literal_foreign_to_coalesce::<B, DB>(left, right, table_id, database)?;
     let target = comparison_target::<B, DB>(left, right, table_id, database, depth)?;
-    for operand in [left, right] {
-        compile_expr_recursive::<B, DB>(operand, table_id, database, out, depth + 1, target)?;
+    for (operand, other) in [(left, right), (right, left)] {
+        let beside = result_width::<B, DB>(other, table_id, database, depth);
+        compile_expr_recursive::<B, DB>(
+            operand,
+            table_id,
+            database,
+            out,
+            depth + 1,
+            LiteralTarget::beside(target, beside),
+        )?;
     }
     let comparison = out.comparison_for(
         left,

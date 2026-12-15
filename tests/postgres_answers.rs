@@ -173,6 +173,16 @@ const CASES: &[Case] = &[
     case("d = 'Infinity'", &[("d", "Infinity")], True),
     case("d > '-inf'", &[("d", "1")], True),
     case("r = 'NaN'", &[("r", "NaN")], True),
+    case("r = '0.1'", &[("r", "0.1")], True),
+    case("d = '0.1'", &[("d", "0.1")], True),
+    case("r = '0.1'", &[("r", "0.10000000149011612")], True),
+    case("d = '0.1'", &[("d", "0.10000000149011612")], False),
+    case("r * 3 = '0.3'", &[("r", "0.1")], False),
+    case("r * 2 = '0.2'", &[("r", "0.1")], False),
+    case("r IN ('0.1', '0.2')", &[("r", "0.2")], True),
+    case("r BETWEEN '0.1' AND '0.2'", &[("r", "0.1")], True),
+    case("i = '5'", &[("i", "5")], True),
+    case("b = '3000000000'", &[("b", "3000000000")], True),
     case("d = 0.1 + 0.2", &[("d", "0.30000000000000004")], False),
     case("d = 0.1 + 0.2", &[("d", "0.3")], True),
     case("d > 0.1 + 0.2", &[("d", "0.30000000000000004")], True),
@@ -334,6 +344,9 @@ const ROUTED: &[Case] = &[
     case("n + i = 2.5", &[("n", "0.5"), ("i", "2")], True),
     case("i + d = 1.5", &[("i", "1"), ("d", "0.5")], True),
     case("i + 0.5 > i", &[("i", "2147483647")], True),
+    case("r * '3' = '0.3'", &[("r", "0.1")], True),
+    case("i + '1' > i", &[("i", "2147483647")], Raises("22003")),
+    case("sm + '1' > sm", &[("sm", "32767")], Raises("22003")),
     case("dt + 1 = '2026-12-16'", &[("dt", "2026-12-15")], True),
     case("dt - 1 < dt", &[("dt", "2026-12-15")], True),
     case("dt - dt = 0", &[("dt", "2026-12-15")], True),
@@ -443,8 +456,8 @@ fn the_vm_gives_postgresql_answers() {
 }
 
 /// A literal PostgreSQL reads by the session's `TimeZone` or `DateStyle`, by
-/// the current time, into a value the VM does not hold, or at the width of
-/// the column beside it, is left to PostgreSQL.
+/// the current time, or into a value the VM does not hold, is left to
+/// PostgreSQL.
 #[test]
 fn a_literal_read_by_the_session_or_the_clock_is_left_to_postgresql() {
     let database = database();
@@ -455,8 +468,6 @@ fn a_literal_read_by_the_session_or_the_clock_is_left_to_postgresql() {
         "tz = '2026-12-15 12:45:00'",
         "dt = '01/02/2026'",
         "ts = 'infinity'",
-        "r = '0.1'",
-        "d = '0.1'",
     ]
     .into_iter()
     .filter_map(|condition| match compiled(condition, &database) {

@@ -10,8 +10,8 @@ use super::parse_helpers::{
 use super::{parse_custom_literal, SqlLiteralParse};
 use crate::backend::pg_text::{cell_value, CellValueError};
 use crate::backend::{
-    at_float4, declared_type_of, FloatWidth, IntWidth, MySql, Postgres, SQLite, ScalarFamily,
-    SqliteJson, TextWidth, Value, ValueKind, ValueKindOf,
+    at_float4, declared_type_of, DeclaredType, FloatWidth, IntWidth, MySql, NumericWidth, Postgres,
+    SQLite, ScalarFamily, SqliteJson, TextWidth, Value, ValueKind, ValueKindOf,
 };
 use crate::{CompileError, NotServed};
 use alloc::string::{String, ToString};
@@ -87,6 +87,16 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> SqlLiteralParse for Postg
         sql: &SqlValue,
         target: ValueKindOf<Self>,
     ) -> Result<Value<Self>, CompileError> {
+        Self::parse_literal_beside(sql, target, None)
+    }
+
+    /// Measured on 18: a quoted literal is typed as the expression beside
+    /// it, so `r = '0.1'` reads float4 and `i + '1'` computes in 32 bits.
+    fn parse_literal_beside(
+        sql: &SqlValue,
+        target: ValueKindOf<Self>,
+        beside: crate::bytecode::ResultWidth,
+    ) -> Result<Value<Self>, CompileError> {
         parse_standard_literal(sql, target, |family| match (family, sql) {
             (ScalarFamily::Bool, SqlValue::Boolean(b)) => Some(Ok(Value::Bool(*b))),
             (ScalarFamily::Uuid, _) => Some(
@@ -103,7 +113,8 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> SqlLiteralParse for Postg
                 "PostgreSQL json has no equality operator".to_string(),
             ))),
             (
-                ScalarFamily::Float
+                ScalarFamily::Int
+                | ScalarFamily::Float
                 | ScalarFamily::Decimal
                 | ScalarFamily::Bytes
                 | ScalarFamily::Date
@@ -111,7 +122,8 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> SqlLiteralParse for Postg
                 | ScalarFamily::Timestamp
                 | ScalarFamily::TimestampTz,
                 _,
-            ) => quoted_string(sql).map(|text| postgres_quoted_literal::<V>(text, family, sql)),
+            ) => quoted_string(sql)
+                .map(|text| postgres_quoted_literal::<V>(text, family, beside, sql)),
             (ScalarFamily::Jsonb, _) => Some(
                 quoted_string(sql)
                     .ok_or_else(|| err_shape(sql, target))
@@ -128,11 +140,12 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> SqlLiteralParse for Postg
     }
 }
 
-/// A quoted literal as PostgreSQL's input function for `family` reads it.
+/// A quoted literal as PostgreSQL's input function for `family` reads it, at
+/// the width of the expression beside it.
 ///
-/// A float is read at double precision, and served only where float4 reads
-/// the same value, since the literal takes the width of the column beside
-/// it and that width is not known here.
+/// Beside no declared width, an integer is served only where `smallint`
+/// reads it and a float only where float4 reads the same value, the values
+/// every width agrees on.
 ///
 /// # Errors
 ///
@@ -142,6 +155,7 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> SqlLiteralParse for Postg
 fn postgres_quoted_literal<V: postgres_jsonb_canonical::PgVersion + 'static>(
     text: &str,
     family: ScalarFamily,
+    beside: crate::bytecode::ResultWidth,
     sql: &SqlValue,
 ) -> Result<Value<Postgres<V>>, CompileError> {
     let not_served = || {
@@ -150,18 +164,30 @@ fn postgres_quoted_literal<V: postgres_jsonb_canonical::PgVersion + 'static>(
             kind: family,
         })
     };
-    let declared = declared_type_of(
-        family,
-        IntWidth::SixtyFour,
-        FloatWidth::Double,
-        TextWidth::Varying,
-    );
-    match cell_value::<V>(text, declared) {
-        Ok(Value::Float(float))
-            if !float.is_nan() && at_float4(float).to_bits() != float.to_bits() =>
-        {
-            Err(not_served())
+    let at_width = match (family, beside) {
+        (ScalarFamily::Int, Some(NumericWidth::Int(width))) => Some(DeclaredType::Int(width)),
+        (ScalarFamily::Float, Some(NumericWidth::Float(width))) => Some(DeclaredType::Float(width)),
+        _ => None,
+    };
+    let declared = at_width.unwrap_or_else(|| {
+        declared_type_of(
+            family,
+            IntWidth::SixtyFour,
+            FloatWidth::Double,
+            TextWidth::Varying,
+        )
+    });
+    let every_width_agrees = |value: &Value<Postgres<V>>| match (declared, value) {
+        (DeclaredType::Int(IntWidth::SixtyFour), Value::Int(integer)) => {
+            IntWidth::Sixteen.holds(*integer)
         }
+        (DeclaredType::Float(FloatWidth::Double), Value::Float(float)) => {
+            float.is_nan() || at_float4(*float).to_bits() == float.to_bits()
+        }
+        _ => true,
+    };
+    match cell_value::<V>(text, declared) {
+        Ok(value) if at_width.is_none() && !every_width_agrees(&value) => Err(not_served()),
         Ok(value) => Ok(value),
         Err(CellValueError::Unmodelled(_)) => Err(not_served()),
         Err(CellValueError::Refused(sqlstate)) => Err(super::parse_helpers::err_parse(
