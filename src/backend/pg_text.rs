@@ -3,7 +3,91 @@
 
 use alloc::string::{String, ToString};
 
-use super::{JsonDocument, PgVersion, Postgres, ScalarText, Value};
+use sql_values::postgres::{cast_text, BuiltinType, CastValue, PgBytea};
+use sqlstate::{pg, SqlState};
+
+use super::chrono_bridge::{date_from_pg, time_from_pg, timestamp_from_pg, timestamp_tz_from_pg};
+use super::{
+    DeclaredType, FloatWidth, IntWidth, Interval, JsonDocument, PgVersion, Postgres, ScalarText,
+    Value,
+};
+
+/// Why a cell's text gives no [`Value`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellValueError {
+    /// PostgreSQL's input function for the declared type refuses the text,
+    /// raising this SQLSTATE.
+    Refused(SqlState),
+    /// The VM holds no value of this type for the text, so the cell is read
+    /// as text elsewhere.
+    Unmodelled(DeclaredType),
+}
+
+/// The value PostgreSQL's input function for `declared` reads from `text`,
+/// the cell's text output.
+///
+/// Text and enum labels take the one allocation of their `String`, and
+/// `bytea`, `numeric` and `jsonb` the storage of their value.
+///
+/// # Errors
+///
+/// [`CellValueError::Refused`] with the SQLSTATE PostgreSQL raises for text
+/// its input function refuses, and [`CellValueError::Unmodelled`] for `json`
+/// and for a value the VM's payload cannot hold, such as an infinite
+/// timestamp.
+pub fn cell_value<V: PgVersion + 'static>(
+    text: &str,
+    declared: DeclaredType,
+) -> Result<Value<Postgres<V>>, CellValueError> {
+    let unmodelled = CellValueError::Unmodelled(declared);
+    let target = match declared {
+        DeclaredType::Text(_) | DeclaredType::Enum => return Ok(Value::String(text.to_string())),
+        DeclaredType::Bytes => {
+            return PgBytea::parse(text)
+                .map(|bytes| Value::Bytes(bytes.into_bytes()))
+                .map_err(|_| CellValueError::Refused(pg::INVALID_TEXT_REPRESENTATION));
+        }
+        DeclaredType::Json => return Err(unmodelled),
+        DeclaredType::Bool => BuiltinType::Boolean,
+        DeclaredType::Int(IntWidth::UpToThirtyTwo) => BuiltinType::Integer,
+        DeclaredType::Int(IntWidth::SixtyFour) => BuiltinType::Bigint,
+        DeclaredType::Float(FloatWidth::Single) => BuiltinType::Real,
+        DeclaredType::Float(FloatWidth::Double) => BuiltinType::DoublePrecision,
+        DeclaredType::Decimal => BuiltinType::Numeric(None),
+        DeclaredType::Uuid => BuiltinType::Uuid,
+        DeclaredType::Date => BuiltinType::Date,
+        DeclaredType::Time => BuiltinType::Time(None),
+        DeclaredType::Timestamp => BuiltinType::Timestamp(None),
+        DeclaredType::TimestampTz => BuiltinType::TimestampTz(None),
+        DeclaredType::Interval => {
+            BuiltinType::Interval(sql_values::postgres::IntervalTypmod::UNMODIFIED)
+        }
+        DeclaredType::Jsonb => BuiltinType::Jsonb,
+    };
+    let value = cast_text(text, target)
+        .map_err(|error| error.sqlstate().map_or(unmodelled, CellValueError::Refused))?;
+    Ok(match value {
+        CastValue::Boolean(flag) => Value::Bool(flag),
+        CastValue::Integer(number) => Value::Int(i64::from(number)),
+        CastValue::Bigint(number) => Value::Int(number),
+        CastValue::Float4(number) => Value::Float(f64::from(number.value())),
+        CastValue::Float8(number) => Value::Float(number.value()),
+        CastValue::Numeric(number) => Value::Decimal(number),
+        CastValue::Uuid(uuid) => Value::Uuid(uuid::Uuid::from_bytes(*uuid.as_bytes())),
+        CastValue::Date(date) => Value::Date(date_from_pg(date).ok_or(unmodelled)?),
+        CastValue::Time(time) => Value::Time(time_from_pg(time).ok_or(unmodelled)?),
+        CastValue::Timestamp(stamp) => {
+            Value::Timestamp(timestamp_from_pg(stamp).ok_or(unmodelled)?)
+        }
+        CastValue::TimestampTz(stamp) => {
+            Value::TimestampTz(timestamp_tz_from_pg(stamp).ok_or(unmodelled)?)
+        }
+        CastValue::Interval(span) => Value::Interval(Interval::from(span)),
+        // `jsonb_in` has accepted the text, which serde_json then holds as the VM's payload.
+        CastValue::Jsonb(_) => Value::Jsonb(serde_json::from_str(text).map_err(|_| unmodelled)?),
+        _ => return Err(unmodelled),
+    })
+}
 
 /// A present cell as PostgreSQL's text input reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,8 +197,10 @@ mod tests {
 
     use sql_values::postgres::PgNumeric;
 
-    use super::{array_text, cell_text, CellText};
-    use crate::backend::{Postgres, Value};
+    use super::{array_text, cell_text, cell_value, CellText, CellValueError};
+    use crate::backend::{
+        DeclaredType, FloatWidth, IntWidth, Interval, Postgres, TextWidth, Value,
+    };
 
     fn text(value: &Value<Postgres>) -> Option<CellText> {
         cell_text(value)
@@ -156,6 +242,174 @@ mod tests {
     fn null_and_missing_differ() {
         assert_eq!(text(&Value::Null), Some(CellText::Null));
         assert_eq!(text(&Value::Missing), None);
+    }
+
+    fn read(text: &str, declared: DeclaredType) -> Result<Value<Postgres>, CellValueError> {
+        cell_value(text, declared)
+    }
+
+    #[test]
+    fn each_modelled_type_reads_postgresql_output_text() {
+        use chrono::{NaiveDate, TimeZone, Utc};
+
+        let date = NaiveDate::from_ymd_opt(2026, 12, 15).expect("a date");
+        let time = date.and_hms_milli_opt(13, 45, 0, 500).expect("a time");
+        let cases: [(&str, DeclaredType, Value<Postgres>); 17] = [
+            ("t", DeclaredType::Bool, Value::Bool(true)),
+            (
+                "-2147483648",
+                DeclaredType::Int(IntWidth::UpToThirtyTwo),
+                Value::Int(-2_147_483_648),
+            ),
+            (
+                "-9223372036854775808",
+                DeclaredType::Int(IntWidth::SixtyFour),
+                Value::Int(i64::MIN),
+            ),
+            (
+                "0.1",
+                DeclaredType::Float(FloatWidth::Single),
+                Value::Float(f64::from(0.1_f32)),
+            ),
+            (
+                "0.1",
+                DeclaredType::Float(FloatWidth::Double),
+                Value::Float(0.1),
+            ),
+            (
+                "-12.3400",
+                DeclaredType::Decimal,
+                Value::Decimal(PgNumeric::parse("-12.3400").expect("a numeric")),
+            ),
+            (
+                "a b ",
+                DeclaredType::Text(TextWidth::Varying),
+                Value::String("a b ".into()),
+            ),
+            (
+                "ab   ",
+                DeclaredType::Text(TextWidth::Fixed),
+                Value::String("ab   ".into()),
+            ),
+            (
+                "\\x00abff",
+                DeclaredType::Bytes,
+                Value::Bytes(vec![0, 0xab, 0xff]),
+            ),
+            (
+                "0b8ea0c1-7a5e-4b1f-9c2d-3e4f5a6b7c8d",
+                DeclaredType::Uuid,
+                Value::Uuid(uuid::Uuid::from_u128(
+                    0x0b8e_a0c1_7a5e_4b1f_9c2d_3e4f_5a6b_7c8d,
+                )),
+            ),
+            ("2026-12-15", DeclaredType::Date, Value::Date(date)),
+            ("13:45:00.5", DeclaredType::Time, Value::Time(time.time())),
+            (
+                "2026-12-15 13:45:00.5",
+                DeclaredType::Timestamp,
+                Value::Timestamp(time),
+            ),
+            (
+                "2026-12-15 13:45:00.5+01",
+                DeclaredType::TimestampTz,
+                Value::TimestampTz(
+                    Utc.from_utc_datetime(&date.and_hms_milli_opt(12, 45, 0, 500).expect("a time")),
+                ),
+            ),
+            (
+                "1 day 02:00:00",
+                DeclaredType::Interval,
+                Value::Interval(Interval::parse("1 day 02:00:00").expect("an interval")),
+            ),
+            (
+                "{\"a\": [1, 2.50]}",
+                DeclaredType::Jsonb,
+                Value::Jsonb(serde_json::from_str("{\"a\": [1, 2.50]}").expect("json")),
+            ),
+            ("happy", DeclaredType::Enum, Value::String("happy".into())),
+        ];
+        for (text, declared, expected) in cases {
+            assert_eq!(
+                read(text, declared).ok(),
+                Some(expected),
+                "{text} as {declared:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_float_reads_postgresql_spellings_without_digits() {
+        let single = DeclaredType::Float(FloatWidth::Single);
+        assert!(matches!(read("NaN", single), Ok(Value::Float(number)) if number.is_nan()));
+        assert_eq!(
+            read("-Infinity", DeclaredType::Float(FloatWidth::Double)).ok(),
+            Some(Value::Float(f64::NEG_INFINITY))
+        );
+    }
+
+    #[test]
+    fn a_read_cell_spells_back_as_the_same_text() {
+        for (written, declared) in [
+            ("NaN", DeclaredType::Decimal),
+            ("\\x00abff", DeclaredType::Bytes),
+            ("1e+20", DeclaredType::Float(FloatWidth::Double)),
+            ("f", DeclaredType::Bool),
+        ] {
+            let value = read(written, declared).expect("PostgreSQL reads it");
+            let spelled = cell_text(&value)
+                .and_then(CellText::into_text)
+                .expect("a text");
+            assert_eq!(read(&spelled, declared).ok(), Some(value), "{written}");
+        }
+    }
+
+    #[test]
+    fn text_postgresql_refuses_raises_its_sqlstate() {
+        use sqlstate::pg;
+
+        let refused = |text, declared| match read(text, declared) {
+            Err(CellValueError::Refused(sqlstate)) => sqlstate,
+            other => panic!("{text} as {declared:?} read as {other:?}"),
+        };
+        let thirty_two = DeclaredType::Int(IntWidth::UpToThirtyTwo);
+        assert_eq!(refused("abc", thirty_two), pg::INVALID_TEXT_REPRESENTATION);
+        assert_eq!(
+            refused("99999999999", thirty_two),
+            pg::NUMERIC_VALUE_OUT_OF_RANGE
+        );
+        assert_eq!(
+            refused("x", DeclaredType::Bool),
+            pg::INVALID_TEXT_REPRESENTATION
+        );
+        assert_eq!(
+            refused("\\x0", DeclaredType::Bytes),
+            pg::INVALID_TEXT_REPRESENTATION
+        );
+        assert_eq!(
+            refused("not-a-uuid", DeclaredType::Uuid),
+            pg::INVALID_TEXT_REPRESENTATION
+        );
+        assert_eq!(
+            refused("2026-13-40", DeclaredType::Date),
+            pg::DATETIME_FIELD_OVERFLOW
+        );
+        assert_eq!(
+            refused("{", DeclaredType::Jsonb),
+            pg::INVALID_TEXT_REPRESENTATION
+        );
+    }
+
+    #[test]
+    fn json_and_unheld_values_leave_the_cell_to_the_engine() {
+        assert_eq!(
+            read("{}", DeclaredType::Json),
+            Err(CellValueError::Unmodelled(DeclaredType::Json))
+        );
+        assert_eq!(
+            read("infinity", DeclaredType::Timestamp),
+            Err(CellValueError::Unmodelled(DeclaredType::Timestamp))
+        );
     }
 
     #[test]
