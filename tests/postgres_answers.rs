@@ -1,0 +1,597 @@
+//! Conditions the VM answers as PostgreSQL 18 answers them, each over one row
+//! read from the text PostgreSQL prints for its cells.
+//!
+//! `recorded_answers_are_postgresql_answers` asks PostgreSQL itself for every
+//! answer recorded here, against the server at `SQL_PREDICATE_VM_POSTGRES_URL`.
+
+use sql_predicate_vm::backend::pg_text::cell_value;
+use sql_predicate_vm::backend::{Postgres, Value};
+use sql_predicate_vm::vm::refusal::EvaluationRefusal;
+use sql_predicate_vm::{catalog, compile, CompileError, Tri, Vm, VmError};
+use sql_traits::structs::ParserDB;
+use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::parser::Parser;
+
+/// The columns of table `t`, in declaration order.
+const COLUMNS: [(&str, &str); 19] = [
+    ("i", "integer"),
+    ("b", "bigint"),
+    ("sm", "smallint"),
+    ("n", "numeric"),
+    ("r", "real"),
+    ("d", "double precision"),
+    ("s", "text COLLATE \"C\""),
+    ("t", "text"),
+    ("v", "varchar(8) COLLATE \"C\""),
+    ("c", "char(4) COLLATE \"C\""),
+    ("bo", "boolean"),
+    ("dt", "date"),
+    ("tm", "time"),
+    ("ts", "timestamp"),
+    ("tz", "timestamptz"),
+    ("iv", "interval"),
+    ("u", "uuid"),
+    ("by", "bytea"),
+    ("j", "jsonb"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    True,
+    False,
+    Null,
+    /// PostgreSQL raises this SQLSTATE.
+    Raises(&'static str),
+}
+
+use Answer::{False, Null, Raises, True};
+
+struct Case {
+    condition: &'static str,
+    /// The text PostgreSQL prints for each cell the row holds, every other
+    /// cell being `NULL`.
+    cells: &'static [(&'static str, &'static str)],
+    answer: Answer,
+}
+
+const fn case(
+    condition: &'static str,
+    cells: &'static [(&'static str, &'static str)],
+    answer: Answer,
+) -> Case {
+    Case {
+        condition,
+        cells,
+        answer,
+    }
+}
+
+const CASES: &[Case] = &[
+    // Integers.
+    case("i = 1", &[("i", "1")], True),
+    case("i = 1", &[("i", "2")], False),
+    case("i = 1", &[], Null),
+    case("i <> 1", &[("i", "2")], True),
+    case("i >= 2 AND i <= 2", &[("i", "2")], True),
+    case("i * 2 = 4", &[("i", "2")], True),
+    case("i / 2 = 2", &[("i", "5")], True),
+    case("i / 2 = -2", &[("i", "-5")], True),
+    case("i % 3 = -2", &[("i", "-5")], True),
+    case("-i = 5", &[("i", "-5")], True),
+    case("+i = 5", &[("i", "5")], True),
+    case("i / 0 = 1", &[("i", "5")], Raises("22012")),
+    case("i % 0 = 1", &[("i", "5")], Raises("22012")),
+    case("i / 0 = 1", &[], Null),
+    case(
+        "b + 1 > b",
+        &[("b", "9223372036854775807")],
+        Raises("22003"),
+    ),
+    case("b * b > 0", &[("b", "4294967296")], Raises("22003")),
+    case(
+        "i + b = 2147483648",
+        &[("i", "2147483647"), ("b", "1")],
+        True,
+    ),
+    case("i / b = 0", &[("i", "1"), ("b", "2")], True),
+    case("i + 1 > i", &[("i", "2147483647")], Raises("22003")),
+    case("i - 1 < i", &[("i", "-2147483648")], Raises("22003")),
+    case("i * i > 0", &[("i", "65536")], Raises("22003")),
+    case("-i > 0", &[("i", "-2147483648")], Raises("22003")),
+    case("i / -1 > 0", &[("i", "-2147483648")], Raises("22003")),
+    case("i % -1 = 0", &[("i", "-2147483648")], True),
+    case("i * 2 / 2 = i", &[("i", "1073741824")], Raises("22003")),
+    case("i + 2147483648 > i", &[("i", "2147483647")], True),
+    case("i + -2147483648 < 0", &[("i", "0")], True),
+    case("i + -2147483648 < 0", &[("i", "-1")], Raises("22003")),
+    case("i - -2147483648 > 0", &[("i", "0")], Raises("22003")),
+    case("i * i = 4294967296", &[("i", "65536")], Raises("22003")),
+    case("i * b > 0", &[("i", "65536"), ("b", "65536")], True),
+    case("i = 1.5", &[("i", "1")], False),
+    case("i < 1.5", &[("i", "1")], True),
+    case("i = 1e2", &[("i", "100")], True),
+    case("b IN (1, 1.5)", &[("b", "1")], True),
+    case("sm + sm > 0", &[("sm", "32767")], Raises("22003")),
+    case("-sm > 0", &[("sm", "-32768")], Raises("22003")),
+    case("sm + 1 > sm", &[("sm", "32767")], True),
+    case("sm * i > 0", &[("sm", "32767"), ("i", "65536")], True),
+    case(
+        "sm * i > 0",
+        &[("sm", "-32768"), ("i", "-65536")],
+        Raises("22003"),
+    ),
+    case("2147483647 + 1 > 0", &[], Raises("22003")),
+    case("2147483647 + 1 > i", &[("i", "0")], Raises("22003")),
+    case(
+        "b = 9223372036854775807",
+        &[("b", "9223372036854775807")],
+        True,
+    ),
+    case("i BETWEEN 1 AND 3", &[("i", "2")], True),
+    case("i NOT BETWEEN 1 AND 3", &[("i", "2")], False),
+    case("i BETWEEN 3 AND 1", &[("i", "2")], False),
+    case("i BETWEEN 1 AND b", &[("i", "2")], Null),
+    case("i IN (1, 2, 3)", &[("i", "2")], True),
+    case("i IN (1, NULL)", &[("i", "2")], Null),
+    case("i IN (1, NULL)", &[("i", "1")], True),
+    case("i NOT IN (1, NULL)", &[("i", "2")], Null),
+    case("i NOT IN (1, 3)", &[("i", "2")], True),
+    case("i IS NULL", &[], True),
+    case("i IS NOT NULL", &[("i", "0")], True),
+    case("i IS DISTINCT FROM NULL", &[], False),
+    case("i IS DISTINCT FROM 1", &[], True),
+    case("i IS NOT DISTINCT FROM b", &[("i", "1"), ("b", "1")], True),
+    case("i IS NOT DISTINCT FROM b", &[], True),
+    case("COALESCE(i, 0) = 0", &[], True),
+    // Numeric.
+    case("n + 0.1 = 0.3", &[("n", "0.2")], True),
+    case("n = 1.50", &[("n", "1.5")], True),
+    case("n / 3 = 0.33333333333333333333", &[("n", "1")], True),
+    case("n * 3 = 1", &[("n", "0.3333333333333333333333333")], False),
+    case("n / 0 = 1", &[("n", "1")], Raises("22012")),
+    case("n > 1e20", &[("n", "100000000000000000001")], True),
+    case("n > 1e300", &[("n", "NaN")], True),
+    case("n + 1 = n", &[("n", "NaN")], True),
+    case("n = i", &[("n", "2.000"), ("i", "2")], True),
+    case("n < d", &[("n", "0.1"), ("d", "0.1")], False),
+    case("-n = 0", &[("n", "0")], True),
+    case("n - n = 0", &[("n", "Infinity")], False),
+    // Floating point.
+    case("d + 0.2 = 0.30000000000000004", &[("d", "0.1")], True),
+    case("d > 1e308", &[("d", "NaN")], True),
+    case("d / 0 = 1", &[("d", "1")], Raises("22012")),
+    case("d = 0", &[("d", "-0")], True),
+    case("d < 0", &[("d", "-0")], False),
+    case("r = 0.1", &[("r", "0.1")], False),
+    case("r = d", &[("r", "0.1"), ("d", "0.1")], False),
+    case("r < d", &[("r", "1"), ("d", "1.5")], True),
+    case("d > n", &[("d", "1e+300"), ("n", "1")], True),
+    case("n = 'NaN'", &[("n", "NaN")], True),
+    case("n = 'Infinity'", &[("n", "Infinity")], True),
+    case("n < '-Infinity'", &[("n", "1")], False),
+    case("d = 'NaN'", &[("d", "NaN")], True),
+    case("d = 'Infinity'", &[("d", "Infinity")], True),
+    case("d > '-inf'", &[("d", "1")], True),
+    case("r = 'NaN'", &[("r", "NaN")], True),
+    case("r = '0.1'", &[("r", "0.1")], True),
+    case("d = '0.1'", &[("d", "0.1")], True),
+    case("r = '0.1'", &[("r", "0.10000000149011612")], True),
+    case("d = '0.1'", &[("d", "0.10000000149011612")], False),
+    case("r * 3 = '0.3'", &[("r", "0.1")], False),
+    case("r * 2 = '0.2'", &[("r", "0.1")], False),
+    case("r IN ('0.1', '0.2')", &[("r", "0.2")], True),
+    case("r BETWEEN '0.1' AND '0.2'", &[("r", "0.1")], True),
+    case("i = '5'", &[("i", "5")], True),
+    case("b = '3000000000'", &[("b", "3000000000")], True),
+    case("d = 0.1 + 0.2", &[("d", "0.30000000000000004")], False),
+    case("d = 0.1 + 0.2", &[("d", "0.3")], True),
+    case("d > 0.1 + 0.2", &[("d", "0.30000000000000004")], True),
+    case("n = 0.1 + 0.2", &[("n", "0.3")], True),
+    case("d = 1 / 2", &[("d", "0")], True),
+    case("d = 1.0 / 3", &[("d", "0.3333333333333333")], True),
+    case("n = 1 / 2", &[("n", "0")], True),
+    case("n = 1.0 / 3", &[("n", "0.33333333333333333333")], True),
+    case("i = 0.5 + 0.5", &[("i", "1")], True),
+    case("i < 0.5 + 0.75", &[("i", "1")], True),
+    case("r = 0.1 + 0.2", &[("r", "0.3")], False),
+    case("r = 0.5 + 0.25", &[("r", "0.75")], True),
+    case("1 < 2.5", &[], True),
+    case("1 = 1.0", &[], True),
+    case("d + 0.1 = 0.1 + 0.2", &[("d", "0.2")], False),
+    case("d * 10 > 0", &[("d", "1e+308")], Raises("22003")),
+    case("d + d > 0", &[("d", "1e+308")], Raises("22003")),
+    case("d - -d > 0", &[("d", "1e+308")], Raises("22003")),
+    case("d * d = 0", &[("d", "1e-308")], Raises("22003")),
+    case("d / 1e-10 > 0", &[("d", "1e+308")], Raises("22003")),
+    case("d / 1e300 = 0", &[("d", "1e-308")], Raises("22003")),
+    case("d / d > 0", &[("d", "Infinity")], True),
+    case("d - d > 1e308", &[("d", "Infinity")], True),
+    case("d * 0 > 1e308", &[("d", "Infinity")], True),
+    case("-d < 0", &[("d", "1e+308")], True),
+    case("r * r > 0", &[("r", "1e+30")], Raises("22003")),
+    case("r + r > 0", &[("r", "3e+38")], Raises("22003")),
+    case("r * r = 0", &[("r", "1e-30")], Raises("22003")),
+    case("r * d > 0", &[("r", "1e+30"), ("d", "1e+30")], True),
+    // Text under the C collation.
+    case("s = 'abc'", &[("s", "abc")], True),
+    case("s < 'abd'", &[("s", "abc")], True),
+    case("s < 'B'", &[("s", "a")], False),
+    case("s > ''", &[("s", " ")], True),
+    case("s LIKE 'a%'", &[("s", "abc")], True),
+    case("s LIKE 'A%'", &[("s", "abc")], False),
+    case("s ILIKE 'A%'", &[("s", "abc")], True),
+    case("s LIKE 'a_c'", &[("s", "abc")], True),
+    case("s LIKE 'a\\%'", &[("s", "a%")], True),
+    case("s LIKE 'a\\%'", &[("s", "ab")], False),
+    case("s LIKE 'ab\\'", &[("s", "abc")], Raises("22025")),
+    case("s LIKE 'ab\\'", &[("s", "ab")], False),
+    case("s LIKE 'a#%' ESCAPE '#'", &[("s", "a%")], True),
+    case("s NOT LIKE '%b%'", &[("s", "abc")], False),
+    case("s NOT ILIKE '%B%'", &[("s", "abc")], False),
+    case("s LIKE '%'", &[], Null),
+    case("s IN ('a', 'b')", &[("s", "b")], True),
+    case("t = 'Abc'", &[("t", "Abc")], True),
+    case("t <> 'abc'", &[("t", "Abc")], True),
+    case("v = 'ab'", &[("v", "ab")], True),
+    case("v = 'ab '", &[("v", "ab")], False),
+    case("c = 'ab'", &[("c", "ab  ")], True),
+    case("c = 'ab '", &[("c", "ab  ")], True),
+    case("c < 'ab!'", &[("c", "ab  ")], True),
+    case("c LIKE 'ab'", &[("c", "ab  ")], False),
+    case("s = c", &[("s", "ab"), ("c", "ab  ")], True),
+    case("s = v", &[("s", "ab"), ("v", "ab")], True),
+    // Booleans.
+    case("bo", &[("bo", "t")], True),
+    case("NOT bo", &[("bo", "f")], True),
+    case("NOT bo", &[], Null),
+    case("bo = true", &[("bo", "f")], False),
+    case("bo IS TRUE", &[], False),
+    case("bo IS NOT TRUE", &[], True),
+    case("bo IS FALSE", &[("bo", "f")], True),
+    case("bo IS NOT FALSE", &[], True),
+    case("bo IS UNKNOWN", &[], True),
+    case("bo AND i > 0", &[("bo", "f")], False),
+    case("bo AND i > 0", &[("bo", "t")], Null),
+    case("bo OR i > 0", &[("bo", "t")], True),
+    case("bo OR i > 0", &[("bo", "f")], Null),
+    case("NOT (bo OR i > 0)", &[("bo", "f"), ("i", "0")], True),
+    case("bo < true", &[("bo", "f")], True),
+    // Dates, times and intervals.
+    case("dt = '2026-12-15'", &[("dt", "2026-12-15")], True),
+    case("dt > '2026-12-14'", &[("dt", "2026-12-15")], True),
+    case(
+        "dt + INTERVAL '1 month' = '2027-01-31'",
+        &[("dt", "2026-12-31")],
+        True,
+    ),
+    case(
+        "dt + INTERVAL '2 months' = '2027-02-28'",
+        &[("dt", "2026-12-31")],
+        True,
+    ),
+    case("ts > '2026-12-15'", &[("ts", "2026-12-15 00:00:01")], True),
+    case(
+        "ts = '2026-12-15T13:45'",
+        &[("ts", "2026-12-15 13:45:00")],
+        True,
+    ),
+    case(
+        "ts + INTERVAL '1 day' = '2026-12-16 13:45'",
+        &[("ts", "2026-12-15 13:45:00")],
+        True,
+    ),
+    case(
+        "ts + iv = '2027-01-15 13:45'",
+        &[("ts", "2026-12-15 13:45:00"), ("iv", "1 mon")],
+        True,
+    ),
+    case(
+        "tz = '2026-12-15 13:45+01'",
+        &[("tz", "2026-12-15 12:45:00+00")],
+        True,
+    ),
+    case("tm < '12:00'", &[("tm", "11:59:59.999999")], True),
+    case("tm = '1:02:03 PM'", &[("tm", "13:02:03")], True),
+    case(
+        "tm + INTERVAL '1 hour' = '00:30'",
+        &[("tm", "23:30:00")],
+        True,
+    ),
+    case(
+        "ts - INTERVAL '1 hour' < ts",
+        &[("ts", "2026-12-15 13:45:00")],
+        True,
+    ),
+    case(
+        "ts + INTERVAL '300000 years' > ts",
+        &[("ts", "2026-12-15 13:45:00")],
+        Raises("22008"),
+    ),
+    case(
+        "tz + INTERVAL '1 hour' > tz",
+        &[("tz", "2026-12-15 12:45:00+00")],
+        True,
+    ),
+    case("iv = INTERVAL '1 day'", &[("iv", "24:00:00")], True),
+    case("iv > INTERVAL '1 month'", &[("iv", "31 days")], True),
+    case("iv = INTERVAL '30 days'", &[("iv", "1 mon")], True),
+    case("iv < INTERVAL '0'", &[("iv", "-00:00:01")], True),
+    // Uuid, bytea and jsonb.
+    case(
+        "u = '0b8ea0c1-7a5e-4b1f-9c2d-3e4f5a6b7c8d'",
+        &[("u", "0b8ea0c1-7a5e-4b1f-9c2d-3e4f5a6b7c8d")],
+        True,
+    ),
+    case(
+        "u < 'ffffffff-ffff-ffff-ffff-ffffffffffff'",
+        &[("u", "0b8ea0c1-7a5e-4b1f-9c2d-3e4f5a6b7c8d")],
+        True,
+    ),
+    case("by = '\\x00ff'", &[("by", "\\x00ff")], True),
+    case("by < '\\x01'", &[("by", "\\x00ff")], True),
+    case("by > '\\x00'", &[("by", "\\x00ff")], True),
+    case("by = 'ab'", &[("by", "\\x6162")], True),
+    case("j IS NOT NULL", &[("j", "{\"a\": 1}")], True),
+];
+
+/// Conditions the VM may leave to PostgreSQL by refusing to compile them, and
+/// otherwise answers as PostgreSQL does.
+const ROUTED: &[Case] = &[
+    case("COALESCE(i, b) = 2", &[("b", "2")], True),
+    case("COALESCE(i, b, 7) = 7", &[], True),
+    case("n % 0.3 = 0.1", &[("n", "1")], True),
+    case("n % 0 = 1", &[("n", "1")], Raises("22012")),
+    case("n + i = 2.5", &[("n", "0.5"), ("i", "2")], True),
+    case("i + d = 1.5", &[("i", "1"), ("d", "0.5")], True),
+    case("i + 0.5 > i", &[("i", "2147483647")], True),
+    case("r * '3' = '0.3'", &[("r", "0.1")], True),
+    case("i + '1' > i", &[("i", "2147483647")], Raises("22003")),
+    case("sm + '1' > sm", &[("sm", "32767")], Raises("22003")),
+    case("dt + 1 = '2026-12-16'", &[("dt", "2026-12-15")], True),
+    case("dt - 1 < dt", &[("dt", "2026-12-15")], True),
+    case("dt - dt = 0", &[("dt", "2026-12-15")], True),
+    case(
+        "dt + 2147483647 > dt",
+        &[("dt", "2026-12-15")],
+        Raises("22008"),
+    ),
+    case(
+        "ts = dt",
+        &[("ts", "2026-12-15 00:00:00"), ("dt", "2026-12-15")],
+        True,
+    ),
+    case("t < 'b'", &[("t", "a")], True),
+    case("j < '{}'", &[("j", "{\"a\": 1}")], False),
+    case("lower(s) = 'a'", &[("s", "A")], True),
+    case("s || 'x' = 'ax'", &[("s", "a")], True),
+    case("i IN (SELECT 1)", &[("i", "1")], True),
+];
+
+fn database() -> ParserDB {
+    let columns = COLUMNS
+        .iter()
+        .map(|(name, declared)| format!("{name} {declared}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    ParserDB::parse::<PostgreSqlDialect>(&format!("CREATE TABLE t ({columns});"))
+        .expect("the table parses")
+}
+
+fn compiled(
+    condition: &str,
+    database: &ParserDB,
+) -> Result<sql_predicate_vm::Compiled<Postgres>, CompileError> {
+    let table = catalog::table_id::<Postgres, _>(database, "t").expect("table t");
+    let expression = Parser::new(&PostgreSqlDialect {})
+        .try_with_sql(condition)
+        .and_then(|mut parser| parser.parse_expr())
+        .expect("the condition parses");
+    compile::<Postgres, _>(&expression, table, database, &PostgreSqlDialect {}, None)
+}
+
+fn row(case: &Case, database: &ParserDB) -> Vec<Value<Postgres>> {
+    let table = catalog::table_id::<Postgres, _>(database, "t").expect("table t");
+    let mut row = vec![Value::Null; COLUMNS.len()];
+    for (name, text) in case.cells {
+        let column = catalog::column_id::<Postgres, _>(database, table, name).expect("a column");
+        let declared = catalog::column_scalar_kind::<Postgres, _>(database, table, column)
+            .and_then(|kind| kind.declared_type())
+            .expect("a builtin column");
+        row[usize::from(column)] =
+            cell_value(text, declared).unwrap_or_else(|error| panic!("{name} = {text}: {error:?}"));
+    }
+    row
+}
+
+/// The SQLSTATE PostgreSQL raises where the VM refuses.
+fn sqlstate(refusal: EvaluationRefusal) -> &'static str {
+    match refusal {
+        EvaluationRefusal::IntegerOverflow { .. }
+        | EvaluationRefusal::DecimalOutOfRange { .. }
+        | EvaluationRefusal::DecimalOutsideFloatRange
+        | EvaluationRefusal::FloatOutOfRange { .. } => "22003",
+        EvaluationRefusal::DivisionByZero { .. } => "22012",
+        EvaluationRefusal::LikePatternEndsWithEscape => "22025",
+        EvaluationRefusal::DatetimeOutOfRange { .. } => "22008",
+        other => panic!("no SQLSTATE for {other:?}"),
+    }
+}
+
+/// What the VM answers for `case`, or the error compiling its condition.
+fn vm_answer(
+    case: &Case,
+    database: &ParserDB,
+    vm: &mut Vm<Postgres>,
+) -> Result<Answer, CompileError> {
+    let compiled = compiled(case.condition, database)?;
+    Ok(match vm.eval(&compiled.program, &row(case, database)[..]) {
+        Ok(possible) if possible.is_open() => panic!("{} is open", case.condition),
+        Ok(possible) => match possible.tri() {
+            Tri::True => True,
+            Tri::False => False,
+            Tri::Unknown => Null,
+        },
+        Err(VmError::Refused(refusal)) => Raises(sqlstate(refusal)),
+        Err(error) => panic!("{}: {error:?}", case.condition),
+    })
+}
+
+#[test]
+fn the_vm_gives_postgresql_answers() {
+    let database = database();
+    let mut vm = Vm::<Postgres>::new();
+    let wrong = CASES
+        .iter()
+        .filter_map(|case| {
+            let answer = vm_answer(case, &database, &mut vm);
+            (answer.as_ref() != Ok(&case.answer))
+                .then(|| format!("{} over {:?}: {answer:?}", case.condition, case.cells))
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        wrong.is_empty(),
+        "answers other than PostgreSQL's:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// A literal PostgreSQL reads by the session's `TimeZone` or `DateStyle`, by
+/// the current time, or into a value the VM does not hold, is left to
+/// PostgreSQL.
+#[test]
+fn a_literal_read_by_the_session_or_the_clock_is_left_to_postgresql() {
+    let database = database();
+    let answered = [
+        "dt = 'today'",
+        "ts < 'now'",
+        "ts > 'tomorrow'",
+        "tz = '2026-12-15 12:45:00'",
+        "dt = '01/02/2026'",
+        "ts = 'infinity'",
+    ]
+    .into_iter()
+    .filter_map(|condition| match compiled(condition, &database) {
+        Err(CompileError::NotServedInProcess(_)) => None,
+        Err(error) => Some(format!("{condition}: {error:?}")),
+        Ok(_) => Some(format!("{condition}: compiled")),
+    })
+    .collect::<Vec<_>>();
+    assert!(
+        answered.is_empty(),
+        "served in process:\n{}",
+        answered.join("\n")
+    );
+}
+
+#[test]
+fn a_condition_the_vm_leaves_to_postgresql_is_refused_or_answered_alike() {
+    let database = database();
+    let mut vm = Vm::<Postgres>::new();
+    let wrong = ROUTED
+        .iter()
+        .filter_map(|case| match vm_answer(case, &database, &mut vm) {
+            Err(CompileError::UnsupportedSql(_) | CompileError::NotServedInProcess(_)) => None,
+            Ok(answer) if answer == case.answer => None,
+            other => Some(format!(
+                "{} over {:?}: {other:?}",
+                case.condition, case.cells
+            )),
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        wrong.is_empty(),
+        "answers other than PostgreSQL's:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn a_cell_the_row_lacks_leaves_the_answer_open_until_the_rest_decides() {
+    let database = database();
+    let mut vm = Vm::<Postgres>::new();
+    let program = compiled("i = 1 OR bo", &database)
+        .expect("compiles")
+        .program;
+    let without_bo = [Value::Int(2)];
+    assert!(vm
+        .eval(&program, &without_bo[..])
+        .expect("evaluates")
+        .is_open());
+    let decided = [Value::Int(1)];
+    assert_eq!(
+        vm.eval(&program, &decided[..]).expect("evaluates").tri(),
+        Tri::True
+    );
+}
+
+/// Each recorded answer is what PostgreSQL answers, asked of the server at
+/// `SQL_PREDICATE_VM_POSTGRES_URL`.
+#[test]
+#[ignore = "reads PostgreSQL 18 at SQL_PREDICATE_VM_POSTGRES_URL"]
+fn recorded_answers_are_postgresql_answers() {
+    let url = std::env::var("SQL_PREDICATE_VM_POSTGRES_URL")
+        .expect("SQL_PREDICATE_VM_POSTGRES_URL names a PostgreSQL 18 server");
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).expect("connects");
+    let server: String = client
+        .query_one("SHOW server_version_num", &[])
+        .expect("a version")
+        .get(0);
+    assert!(server.starts_with("18"), "PostgreSQL {server}");
+    let columns = COLUMNS
+        .iter()
+        .map(|(name, declared)| format!("{name} {declared}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    client
+        .batch_execute(&format!(
+            "SET TimeZone = 'UTC'; CREATE TEMP TABLE t ({columns});"
+        ))
+        .expect("the table is created");
+    let wrong = CASES
+        .iter()
+        .chain(ROUTED)
+        .filter_map(|case| {
+            let mut transaction = client.transaction().expect("a transaction");
+            let (names, texts): (Vec<_>, Vec<_>) = case
+                .cells
+                .iter()
+                .map(|(name, text)| (*name, format!("'{}'", text.replace('\'', "''"))))
+                .unzip();
+            let insert = if names.is_empty() {
+                "INSERT INTO t DEFAULT VALUES".to_string()
+            } else {
+                format!(
+                    "INSERT INTO t ({}) VALUES ({})",
+                    names.join(", "),
+                    texts.join(", ")
+                )
+            };
+            transaction
+                .batch_execute(&insert)
+                .expect("the row is inserted");
+            let answer = match transaction
+                .query_one(&format!("SELECT ({})::text FROM t", case.condition), &[])
+            {
+                Ok(row) => match row.get::<_, Option<&str>>(0) {
+                    Some("true") => Ok(True),
+                    Some("false") => Ok(False),
+                    None => Ok(Null),
+                    Some(other) => panic!("{}: {other}", case.condition),
+                },
+                Err(error) => Err(error.code().expect("a database error").code().to_string()),
+            };
+            transaction.rollback().expect("rolls back");
+            let recorded = match case.answer {
+                Raises(code) => Err(code.to_string()),
+                other => Ok(other),
+            };
+            (answer != recorded)
+                .then(|| format!("{} over {:?}: {answer:?}", case.condition, case.cells))
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        wrong.is_empty(),
+        "PostgreSQL answers otherwise:\n{}",
+        wrong.join("\n")
+    );
+}
