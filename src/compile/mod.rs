@@ -109,6 +109,15 @@ pub enum NotServed {
         /// Right operand's builtin kind.
         right_kind: ScalarFamily,
     },
+    /// The engine reads this literal by a session setting or the current
+    /// time, or into a value the VM does not hold.
+    #[error("the literal {literal:?} is not read as {kind:?} in process")]
+    LiteralNotReproducible {
+        /// The literal's text.
+        literal: String,
+        /// The kind it is read at.
+        kind: ScalarFamily,
+    },
 }
 
 /// One membership term the compiler lifted out of a condition.

@@ -1429,6 +1429,24 @@ fn refuse_mixed_arithmetic<B: Backend, DB: DatabaseLike>(
             .and_then(|kind| kind.family())
     };
     let (left_kind, right_kind) = (kind(left), kind(right));
+    // An integer beside a fractional literal, as in `i + 0.5`, is computed at
+    // the literal's kind, which an integer column has no arithmetic with here.
+    let read_at_its_own_kind = |side: &Expr| {
+        literal_kind::<B>(side, depth).is_ok_and(|kind| {
+            kind.and_then(|kind| kind.family())
+                .is_some_and(|family| family != ScalarFamily::Int)
+        })
+    };
+    if (left_kind == Some(ScalarFamily::Int) && right_kind.is_none() && read_at_its_own_kind(right))
+        || (right_kind == Some(ScalarFamily::Int)
+            && left_kind.is_none()
+            && read_at_its_own_kind(left))
+    {
+        return Err(CompileError::UnsupportedSql(
+            "arithmetic between an integer column and a fractional literal is not computed in process"
+                .to_string(),
+        ));
+    }
     if let (Some(left_kind), Some(right_kind)) = (left_kind, right_kind) {
         if left_kind != right_kind {
             return Err(CompileError::UnsupportedSql(format!(

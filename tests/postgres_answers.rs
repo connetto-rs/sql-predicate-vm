@@ -107,6 +107,10 @@ const CASES: &[Case] = &[
     case("i - -2147483648 > 0", &[("i", "0")], Raises("22003")),
     case("i * i = 4294967296", &[("i", "65536")], Raises("22003")),
     case("i * b > 0", &[("i", "65536"), ("b", "65536")], True),
+    case("i = 1.5", &[("i", "1")], False),
+    case("i < 1.5", &[("i", "1")], True),
+    case("i = 1e2", &[("i", "100")], True),
+    case("b IN (1, 1.5)", &[("b", "1")], True),
     case("sm + sm > 0", &[("sm", "32767")], Raises("22003")),
     case("-sm > 0", &[("sm", "-32768")], Raises("22003")),
     case("sm + 1 > sm", &[("sm", "32767")], True),
@@ -162,6 +166,13 @@ const CASES: &[Case] = &[
     case("r = d", &[("r", "0.1"), ("d", "0.1")], False),
     case("r < d", &[("r", "1"), ("d", "1.5")], True),
     case("d > n", &[("d", "1e+300"), ("n", "1")], True),
+    case("n = 'NaN'", &[("n", "NaN")], True),
+    case("n = 'Infinity'", &[("n", "Infinity")], True),
+    case("n < '-Infinity'", &[("n", "1")], False),
+    case("d = 'NaN'", &[("d", "NaN")], True),
+    case("d = 'Infinity'", &[("d", "Infinity")], True),
+    case("d > '-inf'", &[("d", "1")], True),
+    case("r = 'NaN'", &[("r", "NaN")], True),
     case("d = 0.1 + 0.2", &[("d", "0.30000000000000004")], False),
     case("d = 0.1 + 0.2", &[("d", "0.3")], True),
     case("d > 0.1 + 0.2", &[("d", "0.30000000000000004")], True),
@@ -239,6 +250,44 @@ const CASES: &[Case] = &[
     case("dt = '2026-12-15'", &[("dt", "2026-12-15")], True),
     case("dt > '2026-12-14'", &[("dt", "2026-12-15")], True),
     case(
+        "dt + INTERVAL '1 month' = '2027-01-31'",
+        &[("dt", "2026-12-31")],
+        True,
+    ),
+    case(
+        "dt + INTERVAL '2 months' = '2027-02-28'",
+        &[("dt", "2026-12-31")],
+        True,
+    ),
+    case("ts > '2026-12-15'", &[("ts", "2026-12-15 00:00:01")], True),
+    case(
+        "ts = '2026-12-15T13:45'",
+        &[("ts", "2026-12-15 13:45:00")],
+        True,
+    ),
+    case(
+        "ts + INTERVAL '1 day' = '2026-12-16 13:45'",
+        &[("ts", "2026-12-15 13:45:00")],
+        True,
+    ),
+    case(
+        "ts + iv = '2027-01-15 13:45'",
+        &[("ts", "2026-12-15 13:45:00"), ("iv", "1 mon")],
+        True,
+    ),
+    case(
+        "tz = '2026-12-15 13:45+01'",
+        &[("tz", "2026-12-15 12:45:00+00")],
+        True,
+    ),
+    case("tm < '12:00'", &[("tm", "11:59:59.999999")], True),
+    case("tm = '1:02:03 PM'", &[("tm", "13:02:03")], True),
+    case(
+        "tm + INTERVAL '1 hour' = '00:30'",
+        &[("tm", "23:30:00")],
+        True,
+    ),
+    case(
         "ts - INTERVAL '1 hour' < ts",
         &[("ts", "2026-12-15 13:45:00")],
         True,
@@ -268,6 +317,10 @@ const CASES: &[Case] = &[
         &[("u", "0b8ea0c1-7a5e-4b1f-9c2d-3e4f5a6b7c8d")],
         True,
     ),
+    case("by = '\\x00ff'", &[("by", "\\x00ff")], True),
+    case("by < '\\x01'", &[("by", "\\x00ff")], True),
+    case("by > '\\x00'", &[("by", "\\x00ff")], True),
+    case("by = 'ab'", &[("by", "\\x6162")], True),
     case("j IS NOT NULL", &[("j", "{\"a\": 1}")], True),
 ];
 
@@ -280,6 +333,7 @@ const ROUTED: &[Case] = &[
     case("n % 0 = 1", &[("n", "1")], Raises("22012")),
     case("n + i = 2.5", &[("n", "0.5"), ("i", "2")], True),
     case("i + d = 1.5", &[("i", "1"), ("d", "0.5")], True),
+    case("i + 0.5 > i", &[("i", "2147483647")], True),
     case("dt + 1 = '2026-12-16'", &[("dt", "2026-12-15")], True),
     case("dt - 1 < dt", &[("dt", "2026-12-15")], True),
     case("dt - dt = 0", &[("dt", "2026-12-15")], True),
@@ -385,6 +439,36 @@ fn the_vm_gives_postgresql_answers() {
         wrong.is_empty(),
         "answers other than PostgreSQL's:\n{}",
         wrong.join("\n")
+    );
+}
+
+/// A literal PostgreSQL reads by the session's `TimeZone` or `DateStyle`, by
+/// the current time, into a value the VM does not hold, or at the width of
+/// the column beside it, is left to PostgreSQL.
+#[test]
+fn a_literal_read_by_the_session_or_the_clock_is_left_to_postgresql() {
+    let database = database();
+    let answered = [
+        "dt = 'today'",
+        "ts < 'now'",
+        "ts > 'tomorrow'",
+        "tz = '2026-12-15 12:45:00'",
+        "dt = '01/02/2026'",
+        "ts = 'infinity'",
+        "r = '0.1'",
+        "d = '0.1'",
+    ]
+    .into_iter()
+    .filter_map(|condition| match compiled(condition, &database) {
+        Err(CompileError::NotServedInProcess(_)) => None,
+        Err(error) => Some(format!("{condition}: {error:?}")),
+        Ok(_) => Some(format!("{condition}: compiled")),
+    })
+    .collect::<Vec<_>>();
+    assert!(
+        answered.is_empty(),
+        "served in process:\n{}",
+        answered.join("\n")
     );
 }
 

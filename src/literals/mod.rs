@@ -53,7 +53,9 @@ pub trait SqlLiteralParse: Backend + Sized {
     /// mismatches. Returns [`CompileError::UnsupportedSql`] for
     /// sqlparser variants outside the supported subset (currently
     /// `Placeholder`, `Interval`, `Time`, `Date`, `Boolean` in a
-    /// non-boolean context, etc.).
+    /// non-boolean context, etc.). Returns
+    /// [`CompileError::NotServedInProcess`] for a literal the engine reads by
+    /// a session setting or the current time.
     fn parse_literal(
         sql: &SqlValue,
         target: ValueKindOf<Self>,
@@ -299,18 +301,24 @@ mod tests {
         ));
     }
 
+    /// Measured on PostgreSQL 18: `timestamptz` text without an offset is
+    /// read in the session's `TimeZone`, and `timestamp` text drops an offset.
     #[test]
-    fn temporal_literal_rejects_key_boundaries() {
+    fn temporal_literal_offsets_read_as_postgresql_reads_them() {
         let no_offset = SqlValue::SingleQuotedString("2026-01-01 00:00:00".to_string());
         assert!(matches!(
             Postgres::<Pg18>::parse_literal(&no_offset, ScalarFamily::TimestampTz.into()),
-            Err(CompileError::TypeError(_))
+            Err(CompileError::NotServedInProcess(_))
         ));
-        let with_offset = SqlValue::SingleQuotedString("2026-01-01 00:00:00+00".to_string());
-        assert!(matches!(
+        let with_offset = SqlValue::SingleQuotedString("2026-01-01 00:00:00+05".to_string());
+        assert_eq!(
             Postgres::<Pg18>::parse_literal(&with_offset, ScalarFamily::Timestamp.into()),
-            Err(CompileError::TypeError(_))
-        ));
+            Ok(Value::Timestamp(
+                chrono::NaiveDate::from_ymd_opt(2026, 1, 1)
+                    .and_then(|date| date.and_hms_opt(0, 0, 0))
+                    .expect("a timestamp")
+            ))
+        );
     }
 
     fn typed_interval(sql: &str) -> Result<alloc::string::String, CompileError> {

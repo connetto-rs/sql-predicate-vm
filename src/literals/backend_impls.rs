@@ -8,10 +8,12 @@ use super::parse_helpers::{
     quoted_string,
 };
 use super::{parse_custom_literal, SqlLiteralParse};
+use crate::backend::pg_text::{cell_value, CellValueError};
 use crate::backend::{
-    MySql, Postgres, SQLite, ScalarFamily, SqliteJson, Value, ValueKind, ValueKindOf,
+    at_float4, declared_type_of, FloatWidth, IntWidth, MySql, Postgres, SQLite, ScalarFamily,
+    SqliteJson, TextWidth, Value, ValueKind, ValueKindOf,
 };
-use crate::CompileError;
+use crate::{CompileError, NotServed};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use sqlparser::ast::Value as SqlValue;
@@ -46,6 +48,11 @@ where
         return parsed;
     }
     match (family, sql) {
+        (ScalarFamily::Int, SqlValue::Number(n, _))
+            if B::numeric_literal_family(n) != ScalarFamily::Int =>
+        {
+            B::parse_literal(sql, B::numeric_literal_family(n).into())
+        }
         (ScalarFamily::Int, SqlValue::Number(n, _)) => Ok(Value::Int(parse_i64_literal(n, sql)?)),
         (ScalarFamily::Float, SqlValue::Number(n, _)) => {
             Ok(Value::Float(parse_f64_literal(n, sql)?))
@@ -95,6 +102,16 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> SqlLiteralParse for Postg
             (ScalarFamily::Json, _) => Some(Err(CompileError::TypeError(
                 "PostgreSQL json has no equality operator".to_string(),
             ))),
+            (
+                ScalarFamily::Float
+                | ScalarFamily::Decimal
+                | ScalarFamily::Bytes
+                | ScalarFamily::Date
+                | ScalarFamily::Time
+                | ScalarFamily::Timestamp
+                | ScalarFamily::TimestampTz,
+                _,
+            ) => quoted_string(sql).map(|text| postgres_quoted_literal::<V>(text, family, sql)),
             (ScalarFamily::Jsonb, _) => Some(
                 quoted_string(sql)
                     .ok_or_else(|| err_shape(sql, target))
@@ -108,6 +125,50 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> SqlLiteralParse for Postg
             ),
             _ => None,
         })
+    }
+}
+
+/// A quoted literal as PostgreSQL's input function for `family` reads it.
+///
+/// A float is read at double precision, and served only where float4 reads
+/// the same value, since the literal takes the width of the column beside
+/// it and that width is not known here.
+///
+/// # Errors
+///
+/// [`CompileError::TypeError`] for a text the input function refuses, and
+/// [`NotServed::LiteralNotReproducible`] for one read by a session setting or
+/// the current time, or into a value the VM does not hold.
+fn postgres_quoted_literal<V: postgres_jsonb_canonical::PgVersion + 'static>(
+    text: &str,
+    family: ScalarFamily,
+    sql: &SqlValue,
+) -> Result<Value<Postgres<V>>, CompileError> {
+    let not_served = || {
+        CompileError::NotServedInProcess(NotServed::LiteralNotReproducible {
+            literal: text.to_string(),
+            kind: family,
+        })
+    };
+    let declared = declared_type_of(
+        family,
+        IntWidth::SixtyFour,
+        FloatWidth::Double,
+        TextWidth::Varying,
+    );
+    match cell_value::<V>(text, declared) {
+        Ok(Value::Float(float))
+            if !float.is_nan() && at_float4(float).to_bits() != float.to_bits() =>
+        {
+            Err(not_served())
+        }
+        Ok(value) => Ok(value),
+        Err(CellValueError::Unmodelled(_)) => Err(not_served()),
+        Err(CellValueError::Refused(sqlstate)) => Err(super::parse_helpers::err_parse(
+            sql,
+            family,
+            format_args!("PostgreSQL raises {sqlstate}"),
+        )),
     }
 }
 
