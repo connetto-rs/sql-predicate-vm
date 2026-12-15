@@ -73,6 +73,37 @@ jobs:
       - run: cargo nextest run --release --locked --no-fail-fast ${{ matrix.features.args }}
       - run: cargo test --doc --release --locked ${{ matrix.features.args }}
 
+  postgres-answers:
+    name: recorded answers (PostgreSQL 18)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      SQL_PREDICATE_VM_POSTGRES_URL: host=localhost port=5432 user=postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: nextest
+      - run: cargo nextest run --release --locked --test postgres_answers --run-ignored only
+
   no-std:
     name: check (${{ matrix.target }}, no_std)
     runs-on: ubuntu-26.04

@@ -27,7 +27,9 @@ thiserror = { version = "2.0", default-features = false }
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+postgres = "0.19"
 proptest = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }
 sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main", default-features = false, features = ["serde", "std"] }
 sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 
