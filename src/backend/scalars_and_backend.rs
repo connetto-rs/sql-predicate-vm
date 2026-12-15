@@ -113,8 +113,8 @@ impl ScalarText for bigdecimal::BigDecimal {
 }
 
 /// A decimal carrier: exact arithmetic as the engine computes it, `None`
-/// where it raises that the result is out of range, and the readings
-/// between the carrier, text and [`bigdecimal::BigDecimal`].
+/// where it raises that the result is out of range, and its reading from
+/// text.
 pub trait ScalarDecimal: Sized {
     /// `self + other`.
     fn checked_sum(&self, other: &Self) -> Option<Self>;
@@ -122,16 +122,9 @@ pub trait ScalarDecimal: Sized {
     fn checked_difference(&self, other: &Self) -> Option<Self>;
     /// `self * other`.
     fn checked_product(&self, other: &Self) -> Option<Self>;
-    /// The decimal of an integer.
-    fn from_integer(value: i64) -> Self;
     /// The decimal `text` spells, or `None` when the engine reads no
     /// decimal there.
     fn parse_decimal(text: &str) -> Option<Self>;
-    /// The value as a `BigDecimal`, or `None` for one a `BigDecimal` does
-    /// not hold, such as `NaN` or an infinity.
-    fn to_big_decimal(&self) -> Option<Cow<'_, bigdecimal::BigDecimal>>;
-    /// A `BigDecimal` as this carrier, or `None` outside its range.
-    fn from_big_decimal(value: bigdecimal::BigDecimal) -> Option<Self>;
 }
 
 /// Why an engine gives a decimal quotient no value.
@@ -158,24 +151,8 @@ impl ScalarDecimal for i64 {
         self.checked_mul(*other)
     }
 
-    fn from_integer(value: i64) -> Self {
-        value
-    }
-
     fn parse_decimal(text: &str) -> Option<Self> {
         sql_values::parse_i64(text)
-    }
-
-    fn to_big_decimal(&self) -> Option<Cow<'_, bigdecimal::BigDecimal>> {
-        Some(Cow::Owned(bigdecimal::BigDecimal::from(*self)))
-    }
-
-    fn from_big_decimal(value: bigdecimal::BigDecimal) -> Option<Self> {
-        if value.is_integer() {
-            bigdecimal::ToPrimitive::to_i64(&value)
-        } else {
-            None
-        }
     }
 }
 
@@ -194,20 +171,8 @@ impl ScalarDecimal for bigdecimal::BigDecimal {
         Some(self * other)
     }
 
-    fn from_integer(value: i64) -> Self {
-        Self::from(value)
-    }
-
     fn parse_decimal(text: &str) -> Option<Self> {
         sql_values::parse_decimal(text)
-    }
-
-    fn to_big_decimal(&self) -> Option<Cow<'_, bigdecimal::BigDecimal>> {
-        Some(Cow::Borrowed(self))
-    }
-
-    fn from_big_decimal(value: bigdecimal::BigDecimal) -> Option<Self> {
-        Some(value)
     }
 }
 
@@ -226,20 +191,8 @@ impl ScalarDecimal for sql_values::postgres::PgNumeric {
         self.checked_mul(other).ok()
     }
 
-    fn from_integer(value: i64) -> Self {
-        Self::from(value)
-    }
-
     fn parse_decimal(text: &str) -> Option<Self> {
         Self::parse(text).ok()
-    }
-
-    fn to_big_decimal(&self) -> Option<Cow<'_, bigdecimal::BigDecimal>> {
-        bigdecimal::BigDecimal::try_from(self).ok().map(Cow::Owned)
-    }
-
-    fn from_big_decimal(value: bigdecimal::BigDecimal) -> Option<Self> {
-        Self::parse(&value.to_string()).ok()
     }
 }
 

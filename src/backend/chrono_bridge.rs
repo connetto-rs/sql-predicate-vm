@@ -115,10 +115,10 @@ pub fn parse_time(text: &str) -> Option<NaiveTime> {
 mod tests {
     use super::{
         date_from_pg, date_to_pg, parse_date, parse_time, parse_timestamp, parse_timestamp_tz,
-        time_to_pg, timestamp_from_pg, timestamp_to_pg,
+        time_to_pg, timestamp_from_pg, timestamp_to_pg, timestamp_tz_from_pg, timestamp_tz_to_pg,
     };
     use alloc::string::ToString;
-    use sql_values::postgres::{PgDate, PgTimestamp};
+    use sql_values::postgres::{PgDate, PgTimestamp, PgTimestampTz};
 
     #[test]
     fn a_value_reads_back_as_postgresql_prints_it() {
@@ -132,6 +132,10 @@ mod tests {
             assert_eq!(stored.to_string(), text);
             assert_eq!(timestamp_from_pg(stored), Some(parsed));
         }
+        let instant = parse_timestamp_tz("1999-12-31 23:59:59.999999+00").unwrap();
+        let stored = timestamp_tz_to_pg(&instant).unwrap();
+        assert_eq!(stored.to_string(), "1999-12-31 23:59:59.999999+00");
+        assert_eq!(timestamp_tz_from_pg(stored), Some(instant));
         let day = parse_date("1999-12-31").unwrap();
         assert_eq!(date_to_pg(&day).unwrap().to_string(), "1999-12-31");
         assert_eq!(
@@ -146,6 +150,7 @@ mod tests {
     fn values_chrono_lacks_read_as_none() {
         assert_eq!(parse_timestamp("infinity"), None);
         assert_eq!(timestamp_from_pg(PgTimestamp::NEG_INFINITY), None);
+        assert_eq!(timestamp_tz_from_pg(PgTimestampTz::INFINITY), None);
         assert_eq!(date_from_pg(PgDate::INFINITY), None);
         assert_eq!(parse_time("24:00:00"), None);
         assert_eq!(parse_timestamp("294276-12-31 23:59:59"), None);
