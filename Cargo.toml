@@ -6,7 +6,7 @@ rust-version = "1.95"
 authors = ["Luca"]
 license = "MIT"
 description = "Compile a SQL row predicate once and evaluate it per row with each engine's comparison rules"
-repository = "https://github.com/connetto-rs/subql"
+repository = "https://github.com/connetto-rs/sql-predicate-vm"
 readme = "README.md"
 keywords = ["sql", "predicate", "bytecode", "postgres", "sqlite"]
 categories = ["database", "no-std"]
@@ -44,5 +44,44 @@ std = [
 # Builds a `ScalarKind` from a bare `ScalarFamily`, which only fixtures want.
 testing = []
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+clone_on_ref_ptr = "warn"
+dbg_macro = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+implicit_clone = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+doc_markdown = "allow"
+module_name_repetitions = "allow"
+multiple_crate_versions = "allow"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+# sql-traits follows sqlparser at main, so this crate does too for their types to unify.
+[patch.crates-io]
+sqlparser = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main" }
+sqlparser_derive = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main" }
+
+[profile.testfast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+opt-level = 1
+
+[profile.testfast.package."*"]
+opt-level = 3

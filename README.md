@@ -1,7 +1,7 @@
 # sql-predicate-vm
 
-[![CI](https://github.com/connetto-rs/subql/actions/workflows/ci.yml/badge.svg)](https://github.com/connetto-rs/subql/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/connetto-rs/subql/blob/main/LICENSE)
+[![CI](https://github.com/connetto-rs/sql-predicate-vm/actions/workflows/ci.yml/badge.svg)](https://github.com/connetto-rs/sql-predicate-vm/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/connetto-rs/sql-predicate-vm/blob/main/LICENSE)
 
 Compile a SQL condition over one table once, then evaluate it against each row with the comparison rules of the engine the row comes from (PostgreSQL, MySQL or SQLite). A row is anything implementing [`Row`], and a cell it does not carry leaves the answer open rather than false.
 
