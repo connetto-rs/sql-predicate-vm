@@ -855,7 +855,7 @@ dependencies = [
 [[package]]
 name = "sql-traits"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sql-traits?branch=main#0f3fd882d7c926fad0e51891ea879fd78fc37627"
+source = "git+https://github.com/connetto-rs/sql-traits?branch=main#63fd7f299dd58b7d1be82a5eb6ee7f6ae5f0a10a"
 dependencies = [
  "geometric-traits",
  "once_cell",
@@ -879,18 +879,19 @@ dependencies = [
 [[package]]
 name = "sql-values"
 version = "0.9.0"
-source = "git+https://github.com/connetto-rs/sql-values?branch=main#9723eb4a84a26cf2ea02629e2b626174fc4fb2d6"
+source = "git+https://github.com/connetto-rs/sql-values?branch=main#8c6377b7804dd375fcb1cd35ab8250607bd95dce"
 dependencies = [
  "bigdecimal",
  "jiff",
  "serde",
+ "sqlstate",
  "thiserror",
 ]
 
 [[package]]
 name = "sqlparser"
 version = "0.64.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#14d9c1a6d5d299bf1d5f4fee2e882c7f49216a13"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#a2bfa08cf46ab28f5b9fbd59cb1b2d2a482865d9"
 dependencies = [
  "log",
  "recursive",
@@ -900,7 +901,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-canonicalize"
 version = "0.2.1"
-source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#5f5b8aec77316f6988245d10abf6167c3156b4b4"
+source = "git+https://github.com/connetto-rs/sqlparser-canonicalize?branch=main#526e33209cdeae74926fde6c80fe211da01a97ac"
 dependencies = [
  "recursive",
  "seahash",
@@ -913,7 +914,7 @@ dependencies = [
 [[package]]
 name = "sqlparser-expr-eval"
 version = "0.1.0"
-source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#e0a95f282acef2c2464eebf69079e8cb63567505"
+source = "git+https://github.com/connetto-rs/sqlparser-expr-eval?branch=main#15debbae66127c754b74f3f85537174e7b7aed2f"
 dependencies = [
  "quine-mc_cluskey",
  "recursive",
@@ -957,7 +958,7 @@ dependencies = [
 [[package]]
 name = "sqlparser_derive"
 version = "0.7.0"
-source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#14d9c1a6d5d299bf1d5f4fee2e882c7f49216a13"
+source = "git+https://github.com/apache/datafusion-sqlparser-rs?branch=main#a2bfa08cf46ab28f5b9fbd59cb1b2d2a482865d9"
 dependencies = [
  "proc-macro2",
  "quote",
