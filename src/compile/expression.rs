@@ -83,8 +83,9 @@ pub(super) fn nested_column_scalar_of<B: Backend, DB: DatabaseLike>(
 /// A side reading a column names it, as [`nested_column_scalar_of`] finds it.
 /// With no column on either side the literals name it, through the same
 /// arithmetic and the same `/` rule, so `1 = 7` reads its integers as
-/// integers. Two sides naming different kinds, as in `1 < 2.5`, are typed by
-/// each engine's own rules, so that comparison is refused to a read. With no
+/// integers. An integer beside a decimal, as in `1 < 2.5`, reads at the
+/// decimal. Two sides naming other different kinds are typed by each
+/// engine's own rules, so that comparison is refused to a read. With no
 /// literal naming a kind either, as in `NULL = NULL`, it is text.
 fn comparison_target<B: Backend, DB: DatabaseLike>(
     left: &Expr,
@@ -106,11 +107,13 @@ fn comparison_target<B: Backend, DB: DatabaseLike>(
 /// The kind an arithmetic operation's literals are read at.
 ///
 /// An operand reading a column names it, as for a comparison. With no column
-/// the literals name it, and the result has to be the kind the enclosing
-/// comparison reads, `inherited`. A result of another kind is refused to a
-/// read, since `r > (1 / 2)` divides integers to `0` where reading them at the
-/// float column's kind gives `0.5`. With no literal naming a kind either, the
-/// operands are read at `inherited`.
+/// the literals name it, since measured on PostgreSQL 18 `d = 0.1 + 0.2` adds
+/// two `numeric`s to exactly `0.3` and `r > (1 / 2)` divides integers to `0`.
+/// A numeric result is compared with the numeric kind the enclosing
+/// comparison reads, `inherited`, as any two numeric kinds compare. A result
+/// of a kind that is not numeric is refused to a read unless it is
+/// `inherited`. With no literal naming a kind either, the operands are read
+/// at `inherited`.
 fn arithmetic_target<B: Backend, DB: DatabaseLike>(
     op: &BinaryOperator,
     left: &Expr,
@@ -129,8 +132,15 @@ fn arithmetic_target<B: Backend, DB: DatabaseLike>(
         literal_kind::<B>(left, depth)?,
         literal_kind::<B>(right, depth)?,
     )?;
+    let numeric = |kind: ValueKindOf<B>| {
+        matches!(
+            kind.family(),
+            Some(ScalarFamily::Int | ScalarFamily::Float | ScalarFamily::Decimal)
+        )
+    };
     match operands {
         Some(kind) if quotient_kind::<B>(op, Some(kind)) == Some(inherited) => Ok(kind),
+        Some(kind) if numeric(kind) && numeric(inherited) => Ok(kind),
         Some(_) => Err(CompileError::UnsupportedSql(
             "arithmetic over literals is served where it answers the kind it is compared with"
                 .to_string(),
@@ -150,10 +160,7 @@ fn literal_kind<B: Backend>(
     }
     Ok(match expr {
         Expr::Value(ValueWithSpan { value, .. }) => match value {
-            SqlValue::Number(digits, _) if digits.contains(['.', 'e', 'E']) => {
-                Some(ScalarFamily::Float.into())
-            }
-            SqlValue::Number(..) => Some(ScalarFamily::Int.into()),
+            SqlValue::Number(digits, _) => Some(B::numeric_literal_family(digits).into()),
             SqlValue::SingleQuotedString(_) => Some(ScalarFamily::String.into()),
             SqlValue::Boolean(_) => Some(ScalarFamily::Bool.into()),
             _ => None,
@@ -171,12 +178,20 @@ fn literal_kind<B: Backend>(
     })
 }
 
-/// The one kind two literal kinds name, refusing two different ones.
+/// The one kind two literal kinds name, an integer beside a decimal read as
+/// the decimal, refusing two other different ones.
 fn agreeing_kind<B: Backend>(
     left: Option<ValueKindOf<B>>,
     right: Option<ValueKindOf<B>>,
 ) -> Result<Option<ValueKindOf<B>>, CompileError> {
+    let decimal: ValueKindOf<B> = ScalarFamily::Decimal.into();
+    let integer: ValueKindOf<B> = ScalarFamily::Int.into();
     match (left, right) {
+        (Some(left), Some(right))
+            if (left, right) == (integer, decimal) || (left, right) == (decimal, integer) =>
+        {
+            Ok(Some(decimal))
+        }
         (Some(left), Some(right)) if left != right => Err(CompileError::UnsupportedSql(
             "literals of two kinds with no column beside them are typed by each engine's own rules"
                 .to_string(),
