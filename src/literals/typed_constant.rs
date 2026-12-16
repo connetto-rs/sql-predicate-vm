@@ -472,6 +472,29 @@ mod tests {
         }
     }
 
+    /// A type that is no built-in, a cast sql-values does not model, a
+    /// literal that is no quoted text, a type the VM does not compare, a
+    /// value it does not carry and a cast of no constant are each left to
+    /// PostgreSQL.
+    #[test]
+    fn a_constant_the_vm_does_not_carry_is_refused() {
+        for condition in [
+            "owner = CAST('happy' AS mood)",
+            "owner = CAST('(1,2)' AS point)",
+            "owner = CAST(X'61' AS text)",
+            "owner = CAST('1.5' AS real)",
+            "seen = DATE 'infinity'",
+            "qty = CAST(-qty AS integer)",
+            "qty = CAST(-'1' AS integer)",
+        ] {
+            assert!(
+                matches!(compile(condition), Err(CompileError::UnsupportedSql(_))),
+                "{condition} compiled to {:?}",
+                compile(condition)
+            );
+        }
+    }
+
     #[test]
     fn a_backend_that_does_not_fold_typed_constants_refuses_them() {
         let database =

@@ -343,11 +343,103 @@ const CASES: &[Case] = &[
     case("n = CAST(NULL AS numeric)", &[("n", "1")], Null),
     case("CAST('t' AS boolean)", &[], True),
     case("i IN (CAST(1 AS integer), 2)", &[("i", "1")], True),
+    case("sm = CAST(-3 AS smallint)", &[("sm", "-3")], True),
+    case("i = CAST(-(2) AS integer)", &[("i", "-2")], True),
+    case("b = 9000000000::bigint", &[("b", "9000000000")], True),
+    case("d = CAST('1.5' AS double precision)", &[("d", "1.5")], True),
+    case("s = CAST('ab' AS varchar(8))", &[("s", "ab")], True),
+    case(
+        "ts = TIMESTAMP '2026-01-02 03:04:05'",
+        &[("ts", "2026-01-02 03:04:05")],
+        True,
+    ),
+    case("tm = TIME '03:04:05'", &[("tm", "03:04:05")], True),
+    case("iv = CAST('1 day' AS interval)", &[("iv", "1 day")], True),
+    case(
+        "u = UUID '0b8ea0c1-7a5e-4b1f-9c2d-3e4f5a6b7c8d'",
+        &[("u", "0b8ea0c1-7a5e-4b1f-9c2d-3e4f5a6b7c8d")],
+        True,
+    ),
+    case("j = '{\"a\": 1}'::jsonb", &[("j", "{\"a\": 1}")], True),
+    case(
+        "i = CAST(CAST('7' AS text) AS integer)",
+        &[("i", "7")],
+        True,
+    ),
+    case("bo = CAST(true AS boolean)", &[("bo", "false")], False),
+];
+
+/// Typed constants whose cast PostgreSQL raises on, each with the SQLSTATE it
+/// raises.
+const RAISING: &[Case] = &[
+    case("i = CAST('abc' AS integer)", &[], Raises("22P02")),
+    case("dt = DATE 'nope'", &[], Raises("22007")),
+    case("j = '\"\\u0000\"'::jsonb", &[], Raises("22P05")),
+    case("j = '{'::jsonb", &[], Raises("22P02")),
+    case("sm = CAST(40000 AS smallint)", &[], Raises("22003")),
+    case(
+        "d = CAST('1e400' AS double precision)",
+        &[],
+        Raises("22003"),
+    ),
+    case("n = CAST(123.45 AS numeric(3,1))", &[], Raises("22003")),
+    case("n = CAST('1e131072' AS numeric)", &[], Raises("22003")),
+    case(
+        "i = CAST(CAST('NaN' AS numeric) AS integer)",
+        &[],
+        Raises("0A000"),
+    ),
+    case(
+        "i = CAST(CAST('Infinity' AS numeric) AS integer)",
+        &[],
+        Raises("0A000"),
+    ),
+    case("dt = DATE '2026-13-01'", &[], Raises("22008")),
+    case(
+        "ts = TIMESTAMP '294277-01-01 00:00:00'",
+        &[],
+        Raises("22008"),
+    ),
+    case(
+        "iv = CAST('178956971 years' AS interval)",
+        &[],
+        Raises("22008"),
+    ),
+    case(
+        "iv = CAST('2147483648 days' AS interval)",
+        &[],
+        Raises("22015"),
+    ),
+    case(
+        "tm = CAST(CAST('infinity' AS interval) AS time)",
+        &[],
+        Raises("22008"),
+    ),
+    case(
+        "ts = CAST(DATE '5874897-01-01' AS timestamp)",
+        &[],
+        Raises("22008"),
+    ),
+    case(
+        "b = CAST(CAST('t' AS boolean) AS bigint)",
+        &[],
+        Raises("42846"),
+    ),
+    case("i = CAST('\"a\"'::jsonb AS integer)", &[], Raises("22023")),
 ];
 
 /// Conditions the VM may leave to PostgreSQL by refusing to compile them, and
 /// otherwise answers as PostgreSQL does.
 const ROUTED: &[Case] = &[
+    case(
+        "tz = CAST('2026-01-01 00:00:00+00' AS timestamptz)",
+        &[("tz", "2026-01-01 00:00:00+00")],
+        True,
+    ),
+    case("by = CAST('\\x01' AS bytea)", &[("by", "\\x01")], True),
+    case("dt < DATE 'infinity'", &[("dt", "2026-01-01")], True),
+    case("c = 'ab'::text", &[("c", "ab")], True),
+    case("i + CAST(1 AS integer) = 2", &[("i", "1")], True),
     case("COALESCE(i, b) = 2", &[("b", "2")], True),
     case("COALESCE(i, b, 7) = 7", &[], True),
     case("n % 0.3 = 0.1", &[("n", "1")], True),
@@ -445,6 +537,33 @@ fn vm_answer(
         Err(VmError::Refused(refusal)) => Raises(sqlstate(refusal)),
         Err(error) => panic!("{}: {error:?}", case.condition),
     })
+}
+
+#[test]
+fn a_constant_postgresql_raises_on_fails_compilation_with_its_sqlstate() {
+    let database = database();
+    let wrong = RAISING
+        .iter()
+        .filter_map(|case| {
+            let Raises(expected) = case.answer else {
+                panic!("{} records no SQLSTATE", case.condition);
+            };
+            match compiled(case.condition, &database) {
+                Err(CompileError::ConstantRaises { sqlstate, .. })
+                    if sqlstate.as_str() == expected =>
+                {
+                    None
+                }
+                Err(error) => Some(format!("{}: {error:?}", case.condition)),
+                Ok(_) => Some(format!("{}: compiled", case.condition)),
+            }
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        wrong.is_empty(),
+        "constants raising otherwise than PostgreSQL:\n{}",
+        wrong.join("\n")
+    );
 }
 
 #[test]
@@ -561,6 +680,7 @@ fn recorded_answers_are_postgresql_answers() {
     let wrong = CASES
         .iter()
         .chain(ROUTED)
+        .chain(RAISING)
         .filter_map(|case| {
             let mut transaction = client.transaction().expect("a transaction");
             let (names, texts): (Vec<_>, Vec<_>) = case
