@@ -19,6 +19,7 @@ use sql_traits::prelude::DatabaseLike;
 use sqlparser::ast::Expr;
 use sqlparser::dialect::Dialect;
 use sqlparser_canonicalize::{CanonicalizeError, Canonicalizer};
+use sqlparser_expr_eval::EvalDialect;
 
 /// Why a condition does not compile.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -202,7 +203,7 @@ where
     B: Backend + SqlLiteralParse,
     DB: DatabaseLike,
 {
-    let canonicalizer = Canonicalizer::new(dialect as &dyn Dialect);
+    let canonicalizer = Canonicalizer::new(dialect);
     let (program, terms) = expression::compile_expression::<B, DB>(
         condition,
         table_id,
@@ -228,7 +229,10 @@ pub fn always_true<B: Backend + SqlLiteralParse>() -> Result<BytecodeProgram<B>,
 }
 
 /// `expr`'s canonical text under `canonicalizer`.
-fn normalize(expr: &Expr, canonicalizer: &Canonicalizer<'_>) -> Result<String, CompileError> {
+fn normalize<D: Dialect + EvalDialect>(
+    expr: &Expr,
+    canonicalizer: &Canonicalizer<'_, D>,
+) -> Result<String, CompileError> {
     Ok(canonicalizer.normalize_where_clause(Some(expr))?)
 }
 
