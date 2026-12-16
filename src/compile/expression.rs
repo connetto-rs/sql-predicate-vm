@@ -434,7 +434,7 @@ pub(super) fn compile_expression<B, DB>(
     expr: &Expr,
     table_id: TableId,
     database: &DB,
-    canonicalizer: &Canonicalizer<'_>,
+    canonicalizer: &Canonicalizer<'_, B::Dialect>,
     increment: Option<crate::backend::DivisionPrecisionIncrement>,
 ) -> Result<(BytecodeProgram<B>, Vec<CompiledTerm>), CompileError>
 where
@@ -474,7 +474,7 @@ where
 /// order below never ties on filters SubQL serves.
 fn canonicalize_term_slots<B: Backend>(
     compiling: &mut Compiling<B>,
-    canonicalizer: &Canonicalizer<'_>,
+    canonicalizer: &Canonicalizer<'_, B::Dialect>,
 ) -> Result<Vec<CompiledTerm>, CompileError> {
     let terms = core::mem::take(&mut compiling.terms);
     if terms.len() < 2 {

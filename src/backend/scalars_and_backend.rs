@@ -899,7 +899,7 @@ pub trait Backend: 'static {
     }
 
     /// SQL parser dialect for this backend.
-    type Dialect: sqlparser::dialect::Dialect;
+    type Dialect: sqlparser::dialect::Dialect + sqlparser_expr_eval::EvalDialect;
 
     /// SQL `BOOL` representation.
     ///
