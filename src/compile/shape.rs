@@ -10,10 +10,10 @@ use sql_traits::{
     prelude::DatabaseLike, structs::TargetName, utils::identifier_resolution::identifiers_match,
 };
 use sqlparser::ast::{
-    BinaryOperator, CastKind, Distinct, Expr, Fetch, ForClause, FormatClause, FunctionArg,
-    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, InTarget, LimitClause, LockClause,
-    ObjectName, PipeOperator, Query, Select, SelectItem, SelectModifiers, SetExpr, Setting,
-    TableFactor, With,
+    BinaryOperator, CastKind, Distinct, Expr, Fetch, ForClause, FormatClause, Function,
+    FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, InTarget, LimitClause,
+    LockClause, ObjectName, PipeOperator, Query, Select, SelectItem, SelectModifiers, SetExpr,
+    Setting, TableFactor, With,
 };
 
 /// Whether a `GROUP BY` is a served shape where the clause gate is applied.
@@ -371,7 +371,7 @@ fn balanced(op: &BinaryOperator, mut operands: Vec<Expr>) -> Option<Expr> {
 /// Recurses through exactly the composite variants the predicate compiler
 /// handles, so the two agree on what SubQL's predicate language contains. A
 /// variant outside that set is a leaf here, and the compiler refuses it anyway.
-fn contains_matching(expr: &Expr, matches: fn(&Expr) -> bool) -> bool {
+pub(super) fn contains_matching(expr: &Expr, matches: &dyn Fn(&Expr) -> bool) -> bool {
     if matches(expr) {
         return true;
     }
@@ -415,7 +415,7 @@ fn contains_matching(expr: &Expr, matches: fn(&Expr) -> bool) -> bool {
 
 /// Is there a subquery of any kind anywhere in `expr`?
 fn contains_subquery(expr: &Expr) -> bool {
-    contains_matching(expr, |inner| {
+    contains_matching(expr, &|inner| {
         matches!(
             inner,
             Expr::In {
@@ -434,7 +434,7 @@ fn contains_subquery(expr: &Expr) -> bool {
 /// would describe the wrong thing. `EXISTS` counts, since the bounded
 /// membership `EXISTS` is a term and its negation is the same subtraction.
 pub(super) fn contains_membership_subquery(expr: &Expr) -> bool {
-    contains_matching(expr, |inner| {
+    contains_matching(expr, &|inner| {
         matches!(
             inner,
             Expr::In {
@@ -470,6 +470,20 @@ fn is_columnless_call(expr: &Expr) -> bool {
         } => return is_columnless_call(expr),
         _ => return false,
     };
+    plain_call_arguments(function).is_some_and(|arguments| {
+        arguments.iter().all(|argument| match argument {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(inner)) => {
+                is_literal_argument(inner) || is_columnless_call(inner)
+            }
+            _ => false,
+        })
+    })
+}
+
+/// The arguments of `function` when it is a plain call, with no ODBC
+/// syntax, parameters, filter, null treatment, window, `WITHIN GROUP`,
+/// `KEEP`, `DISTINCT` or argument clause.
+pub(crate) fn plain_call_arguments(function: &Function) -> Option<&[FunctionArg]> {
     if function.uses_odbc_syntax
         || !matches!(function.parameters, FunctionArguments::None)
         || function.filter.is_some()
@@ -478,21 +492,16 @@ fn is_columnless_call(expr: &Expr) -> bool {
         || !function.within_group.is_empty()
         || function.keep.is_some()
     {
-        return false;
+        return None;
     }
     match &function.args {
-        FunctionArguments::None => true,
-        FunctionArguments::Subquery(_) => false,
-        FunctionArguments::List(list) => {
-            list.duplicate_treatment.is_none()
-                && list.clauses.is_empty()
-                && list.args.iter().all(|arg| match arg {
-                    FunctionArg::Unnamed(FunctionArgExpr::Expr(inner)) => {
-                        is_literal_argument(inner) || is_columnless_call(inner)
-                    }
-                    _ => false,
-                })
+        FunctionArguments::None => Some(&[]),
+        FunctionArguments::List(list)
+            if list.duplicate_treatment.is_none() && list.clauses.is_empty() =>
+        {
+            Some(&list.args)
         }
+        FunctionArguments::Subquery(_) | FunctionArguments::List(_) => None,
     }
 }
 
@@ -553,14 +562,6 @@ pub(crate) fn caller_comparison_sides(expr: &Expr) -> Option<(&Expr, &Expr)> {
 #[must_use]
 pub fn is_caller_comparison(expr: &Expr) -> bool {
     caller_comparison_sides(expr).is_some()
-}
-
-/// Is there a caller comparison anywhere in `expr`?
-///
-/// Same purpose as [`contains_membership_subquery`]: a `NOT` over one is
-/// refused before the compiler recurses into it.
-pub(super) fn contains_caller_comparison(expr: &Expr) -> bool {
-    contains_matching(expr, is_caller_comparison)
 }
 
 /// Enforce the bounded form a membership subquery has to take.

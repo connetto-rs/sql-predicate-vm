@@ -367,6 +367,91 @@ const CASES: &[Case] = &[
         True,
     ),
     case("bo = CAST(true AS boolean)", &[("bo", "false")], False),
+    // Constant arrays.
+    case(
+        "i = ANY(string_to_array(CAST('1,2' AS text), ',')::integer[])",
+        &[("i", "2")],
+        True,
+    ),
+    case(
+        "i = ANY(string_to_array(CAST('1,2' AS text), ',')::integer[])",
+        &[("i", "3")],
+        False,
+    ),
+    case(
+        "i = ANY(string_to_array(CAST('1,2' AS text), ',')::integer[])",
+        &[],
+        Null,
+    ),
+    case(
+        "i = ANY(string_to_array(CAST('1' AS text), ',')::integer[])",
+        &[("i", "1")],
+        True,
+    ),
+    case(
+        "i = ANY(string_to_array(CAST('' AS text), ',')::integer[])",
+        &[("i", "1")],
+        False,
+    ),
+    case(
+        "i = ANY(string_to_array(CAST('' AS text), ',')::integer[])",
+        &[],
+        False,
+    ),
+    case(
+        "i <> ALL(string_to_array(CAST('' AS text), ',')::integer[])",
+        &[],
+        True,
+    ),
+    case(
+        "i = ANY(string_to_array(CAST(NULL AS text), ',')::integer[])",
+        &[("i", "1")],
+        Null,
+    ),
+    case(
+        "i <> ALL(string_to_array(CAST(NULL AS text), ',')::integer[])",
+        &[("i", "1")],
+        Null,
+    ),
+    case(
+        "i <> ALL(string_to_array(CAST('1,2' AS text), ',')::integer[])",
+        &[("i", "3")],
+        True,
+    ),
+    case(
+        "i <> ALL(string_to_array(CAST('1,2' AS text), ',')::integer[])",
+        &[("i", "1")],
+        False,
+    ),
+    case(
+        "NOT (i = ANY(string_to_array(CAST('1,2' AS text), ',')::integer[]))",
+        &[("i", "3")],
+        True,
+    ),
+    case("i = ANY(ARRAY[1, NULL]::integer[])", &[("i", "1")], True),
+    case("i = ANY(ARRAY[1, NULL]::integer[])", &[("i", "2")], Null),
+    case("i <> ALL(ARRAY[1, NULL]::integer[])", &[("i", "2")], Null),
+    case("i <> ALL(ARRAY[1, NULL]::integer[])", &[("i", "1")], False),
+    case(
+        "b = ANY('{1,9000000000}'::bigint[])",
+        &[("b", "9000000000")],
+        True,
+    ),
+    case(
+        "s = ANY(string_to_array(CAST('1,,2' AS text), ','))",
+        &[("s", "")],
+        True,
+    ),
+    case(
+        "s = ANY(string_to_array(CAST('1,,2' AS text), ','))",
+        &[("s", "3")],
+        False,
+    ),
+    case("(CAST('admin' AS text) = 'admin') IS TRUE", &[], True),
+    case("(CAST('admin' AS text) = 'user') IS NOT FALSE", &[], False),
+    case("NOT (CAST('admin' AS text) = 'user')", &[], True),
+    case("(CAST('a' AS text) = 'a') IS NOT NULL", &[], True),
+    case("CAST(NULL AS integer) IS NULL", &[], True),
 ];
 
 /// Typed constants whose cast PostgreSQL raises on, each with the SQLSTATE it
@@ -426,6 +511,16 @@ const RAISING: &[Case] = &[
         Raises("42846"),
     ),
     case("i = CAST('\"a\"'::jsonb AS integer)", &[], Raises("22023")),
+    case(
+        "i = ANY(string_to_array(CAST('1,x' AS text), ',')::integer[])",
+        &[],
+        Raises("22P02"),
+    ),
+    case(
+        "i = ANY(string_to_array(CAST('1,,2' AS text), ',')::integer[])",
+        &[],
+        Raises("22P02"),
+    ),
 ];
 
 /// Conditions the VM may leave to PostgreSQL by refusing to compile them, and
@@ -468,6 +563,11 @@ const ROUTED: &[Case] = &[
     case("lower(s) = 'a'", &[("s", "A")], True),
     case("s || 'x' = 'ax'", &[("s", "a")], True),
     case("i IN (SELECT 1)", &[("i", "1")], True),
+    case(
+        "s = ANY(CAST(NULL AS integer[]))",
+        &[("s", "1")],
+        Raises("42883"),
+    ),
 ];
 
 fn database() -> ParserDB {
@@ -564,6 +664,26 @@ fn a_constant_postgresql_raises_on_fails_compilation_with_its_sqlstate() {
         "constants raising otherwise than PostgreSQL:\n{}",
         wrong.join("\n")
     );
+}
+
+/// A set the condition folds to constants compiles in the program, while a
+/// set still reading the session is a caller term.
+#[test]
+fn only_a_set_reading_the_session_is_a_caller_term() {
+    let database = database();
+    let folded = compiled(
+        "i = ANY(string_to_array(CAST('1,2' AS text), ',')::integer[])",
+        &database,
+    )
+    .expect("a constant set compiles");
+    assert_eq!(folded.terms.len(), 0);
+    let session = compiled(
+        "i = ANY(string_to_array(current_setting('app.orgs'), ',')::integer[])",
+        &database,
+    )
+    .expect("a set read from the session compiles to a term");
+    assert_eq!(session.terms.len(), 1);
+    assert!(session.terms[0].compares_the_caller());
 }
 
 #[test]
