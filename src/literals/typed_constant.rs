@@ -72,9 +72,17 @@ struct Folded {
     /// The constant's type, `None` for a type outside `pg_catalog`.
     data_type: Option<BuiltinType>,
     /// The type of the constant's elements when it is an array.
-    element: Option<BuiltinType>,
+    element: Option<Type<CatalogType>>,
     /// What the evaluator folds the constant to.
     evaluation: Evaluation<CatalogType>,
+}
+
+/// `data_type` when it is a type of `pg_catalog`.
+const fn builtin(data_type: Option<&Type<CatalogType>>) -> Option<BuiltinType> {
+    match data_type {
+        Some(Type::Builtin(builtin)) => Some(*builtin),
+        _ => None,
+    }
 }
 
 impl Folded {
@@ -125,16 +133,12 @@ fn fold<DB: DatabaseLike>(constant: &Expr, database: &DB) -> Result<Folded, Comp
             "the constant {constant} is not folded to one value in process"
         )));
     }
-    let builtin = |data_type: Option<&Type<CatalogType>>| match data_type {
-        Some(Type::Builtin(builtin)) => Some(*builtin),
-        _ => None,
-    };
     let element = evaluation
         .ty()
         .and_then(|data_type| data_type.element(&view));
     Ok(Folded {
         data_type: builtin(evaluation.ty()),
-        element: builtin(element.as_ref()),
+        element,
         evaluation,
     })
 }
@@ -227,19 +231,14 @@ pub(super) fn postgres_elements<V: PgVersion + 'static, DB: DatabaseLike>(
     database: &DB,
 ) -> Result<super::ConstantElements<Postgres<V>>, CompileError> {
     let folded = fold(constant, database)?;
-    if folded.element.is_none() {
+    let (Some(element), None | Some(PgValue::Array(_))) = (&folded.element, folded.value()) else {
         return Err(CompileError::UnsupportedSql(format!(
             "the constant {constant} is no array"
         )));
-    }
-    let family = compared_family(constant, folded.element)?;
-    let Some(value) = folded.value() else {
-        return Ok((family.into(), None));
     };
-    let PgValue::Array(array) = value else {
-        return Err(CompileError::UnsupportedSql(format!(
-            "the constant {constant} is no array"
-        )));
+    let family = compared_family(constant, builtin(Some(element)))?;
+    let Some(PgValue::Array(array)) = folded.value() else {
+        return Ok((family.into(), None));
     };
     let elements = array
         .elements()
@@ -252,6 +251,7 @@ pub(super) fn postgres_elements<V: PgVersion + 'static, DB: DatabaseLike>(
 #[cfg(test)]
 mod tests {
     use crate::backend::{Postgres, SQLite, ScalarDecimal, Value};
+    use crate::literals::SqlLiteralParse;
     use crate::{CompileError, Tri, Vm};
     use alloc::string::String;
     use sql_traits::structs::ParserDB;
@@ -266,9 +266,9 @@ mod tests {
 
     const TENANT: &str = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11";
 
-    /// Compile `condition` over `t` for PostgreSQL.
-    fn compile(condition: &str) -> Result<crate::BytecodeProgram<Postgres>, CompileError> {
-        let database = ParserDB::parse::<PostgreSqlDialect>(DDL).expect("the DDL parses");
+    /// Compile `condition` over `t` of `ddl` for PostgreSQL.
+    fn compile_over(ddl: &str, condition: &str) -> Result<crate::Compiled<Postgres>, CompileError> {
+        let database = ParserDB::parse::<PostgreSqlDialect>(ddl).expect("the DDL parses");
         let table =
             crate::catalog::table_id::<Postgres, _>(&database, "t").expect("t is cataloged");
         let condition = sqlparser::parser::Parser::new(&PostgreSqlDialect {})
@@ -276,7 +276,16 @@ mod tests {
             .and_then(|mut parser| parser.parse_expr())
             .expect("the condition parses");
         crate::compile::<Postgres, _>(&condition, table, &database, &PostgreSqlDialect {}, None)
-            .map(|compiled| compiled.program)
+    }
+
+    /// Compile `condition` over `t` for PostgreSQL.
+    fn compile(condition: &str) -> Result<crate::BytecodeProgram<Postgres>, CompileError> {
+        compile_over(DDL, condition).map(|compiled| compiled.program)
+    }
+
+    /// Whether compiling `condition` is refused as not supported.
+    fn unsupported(condition: &str) -> bool {
+        matches!(compile(condition), Err(CompileError::UnsupportedSql(_)))
     }
 
     /// The row `(1, owner, qty, price, tenant, true, 'ab ', 2026-12-15, 'happy')`.
@@ -476,8 +485,9 @@ mod tests {
 
     /// A type that is no built-in, a cast sql-values does not model, a
     /// literal that is no quoted text, a type the VM does not compare, a
-    /// value it does not carry and a cast of no constant are each left to
-    /// PostgreSQL.
+    /// value it does not carry, a cast of no constant, a call with a clause
+    /// or a named argument and a name the catalog cannot resolve are each
+    /// left to PostgreSQL.
     #[test]
     fn a_constant_the_vm_does_not_carry_is_refused() {
         for condition in [
@@ -488,13 +498,125 @@ mod tests {
             "seen = DATE 'infinity'",
             "qty = CAST(-qty AS integer)",
             "qty = CAST(-'1' AS integer)",
+            "owner = lower(DISTINCT 'A')",
+            "seen = make_interval(days => 1)",
+            "qty IN (a.b.c.f(1))",
         ] {
-            assert!(
-                matches!(compile(condition), Err(CompileError::UnsupportedSql(_))),
-                "{condition} compiled to {:?}",
-                compile(condition)
+            assert!(unsupported(condition), "{condition} compiled");
+        }
+    }
+
+    /// `ANY` and `ALL` over a constant that is no array raise `42809` on
+    /// PostgreSQL, and elements the VM does not compare or carry are left to
+    /// PostgreSQL, which compares them.
+    #[test]
+    fn a_constant_set_the_vm_does_not_carry_is_refused() {
+        for condition in [
+            "qty = ANY(CAST(1 AS integer))",
+            "qty = ANY(CAST(NULL AS integer))",
+            "price = ANY(ARRAY[CAST('1.5' AS real)])",
+            "seen = ANY(ARRAY[DATE '5874897-12-31'])",
+            "qty = ANY(ARRAY[CAST('x' AS integer), CAST('99999999999' AS integer)])",
+        ] {
+            assert!(unsupported(condition), "{condition} compiled");
+        }
+    }
+
+    /// Each is refused as the same comparison written with `=` is.
+    #[test]
+    fn a_constant_set_is_refused_beside_what_equality_refuses() {
+        for condition in [
+            "(qty = 1) = ANY(ARRAY[true])",
+            "1 = ANY(ARRAY[1])",
+            "code = ANY(ARRAY['ab '::text])",
+            "(qty + CAST(1 AS integer)) = ANY(ARRAY[2])",
+        ] {
+            assert!(unsupported(condition), "{condition} compiled");
+        }
+        assert!(matches!(
+            compile_over(
+                "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', \
+                 deterministic = false); CREATE TABLE t (name TEXT COLLATE ci);",
+                "name = ANY(ARRAY['a'::text])",
+            ),
+            Err(CompileError::NotServedInProcess(
+                crate::compile::NotServed::CollationNotReproducible { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn a_constant_raises_wherever_it_stands() {
+        for condition in [
+            "CAST('maybe' AS boolean)",
+            "qty IN (1, CAST('x' AS integer))",
+            "qty <> ALL(CAST('{x}' AS integer[]))",
+            "CAST('x' AS integer) IS NULL",
+            "CAST('x' AS integer) IS DISTINCT FROM 2",
+        ] {
+            assert_eq!(
+                raised(condition),
+                pg::INVALID_TEXT_REPRESENTATION,
+                "{condition}"
             );
         }
+        assert_eq!(
+            truth(
+                "CAST(1 AS integer) IS DISTINCT FROM 2",
+                &row("alice", 1, "0")
+            ),
+            Tri::True
+        );
+    }
+
+    /// A comparison to the caller is a term SubQL answers per caller, so no
+    /// truth test, null test or null-safe equality reads it as a value.
+    #[test]
+    fn a_comparison_to_the_caller_is_no_operand() {
+        let caller = "(owner = current_setting('app.user', true))";
+        for condition in [
+            format!("{caller} IS TRUE"),
+            format!("{caller} IS NULL"),
+            format!("{caller} IS DISTINCT FROM true"),
+            format!("true IS DISTINCT FROM {caller}"),
+        ] {
+            assert!(unsupported(&condition), "{condition} compiled");
+        }
+        let terms = compile_over(DDL, "owner = current_user")
+            .expect("a comparison to the caller compiles")
+            .terms;
+        assert_eq!(terms.len(), 1);
+    }
+
+    #[test]
+    fn a_filter_names_at_most_four_caller_sets() {
+        let condition = (1..=5)
+            .map(|setting| {
+                format!(
+                    "qty = ANY(string_to_array(current_setting('app.s{setting}'), ',')::integer[])"
+                )
+            })
+            .collect::<alloc::vec::Vec<_>>()
+            .join(" OR ");
+        assert!(matches!(
+            compile(&condition),
+            Err(CompileError::MembershipTermRefused(_))
+        ));
+    }
+
+    /// Nesting past the compiler's ceiling is no typed constant, so it never
+    /// reaches the evaluator.
+    #[test]
+    fn a_constant_nested_past_the_ceiling_is_not_typed() {
+        let mut nested = sqlparser::parser::Parser::new(&PostgreSqlDialect {})
+            .try_with_sql("CAST(1 AS integer)")
+            .and_then(|mut parser| parser.parse_expr())
+            .expect("the constant parses");
+        assert!(super::is_typed_constant(&nested));
+        for _ in 0..=super::MAX_EXPR_DEPTH {
+            nested = sqlparser::ast::Expr::Nested(alloc::boxed::Box::new(nested));
+        }
+        assert!(!super::is_typed_constant(&nested));
     }
 
     #[test]
@@ -511,5 +633,24 @@ mod tests {
             crate::compile::<SQLite, _>(&condition, table, &database, &SQLiteDialect {}, None),
             Err(CompileError::UnsupportedSql(_))
         ));
+        let sqlparser::ast::Expr::BinaryOp { right: cast, .. } = &condition else {
+            panic!("the condition is a comparison");
+        };
+        assert!(matches!(
+            SQLite::typed_constant(cast, &database),
+            Err(CompileError::UnsupportedSql(_))
+        ));
+        assert!(matches!(
+            SQLite::constant_elements(cast, &database),
+            Err(CompileError::UnsupportedSql(_))
+        ));
+        let caller = sqlparser::parser::Parser::new(&SQLiteDialect {})
+            .try_with_sql("owner = app_user()")
+            .and_then(|mut parser| parser.parse_expr())
+            .expect("the condition parses");
+        let compiled =
+            crate::compile::<SQLite, _>(&caller, table, &database, &SQLiteDialect {}, None)
+                .expect("a comparison to the caller compiles");
+        assert_eq!(compiled.terms.len(), 1);
     }
 }
