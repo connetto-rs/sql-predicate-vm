@@ -351,7 +351,6 @@ mod tests {
 
     #[test]
     fn temporal_literal_maps_representative_values() {
-        use chrono::{DateTime, Utc};
         let ts = SqlValue::SingleQuotedString("2026-01-01 00:00:00".to_string());
         assert!(matches!(
             Postgres::<Pg18>::parse_literal(&ts, ScalarFamily::Timestamp.into()),
@@ -362,10 +361,10 @@ mod tests {
             Ok(Value::Timestamp(_))
         ));
         let tstz = SqlValue::SingleQuotedString("2025-12-31 22:00:00-02".to_string());
-        let expected_utc: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
+        let expected_utc = sql_values::postgres::parse_timestamp_tz("2026-01-01 00:00:00+00");
         assert_eq!(
-            Postgres::<Pg18>::parse_literal(&tstz, ScalarFamily::TimestampTz.into()).unwrap(),
-            Value::TimestampTz(expected_utc)
+            Postgres::<Pg18>::parse_literal(&tstz, ScalarFamily::TimestampTz.into()).ok(),
+            expected_utc.map(Value::TimestampTz)
         );
         let date = SqlValue::SingleQuotedString("2026-01-01".to_string());
         assert!(matches!(
@@ -417,9 +416,7 @@ mod tests {
         assert_eq!(
             Postgres::<Pg18>::parse_literal(&with_offset, ScalarFamily::Timestamp.into()),
             Ok(Value::Timestamp(
-                chrono::NaiveDate::from_ymd_opt(2026, 1, 1)
-                    .and_then(|date| date.and_hms_opt(0, 0, 0))
-                    .expect("a timestamp")
+                sql_values::postgres::parse_timestamp("2026-01-01 00:00:00").expect("a timestamp")
             ))
         );
     }

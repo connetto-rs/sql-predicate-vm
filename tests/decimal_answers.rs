@@ -1,7 +1,6 @@
 //! Decimal arithmetic and the temporal arithmetic around it, answered as
 //! PostgreSQL 18 and MySQL 8.4 answer them over the same cells.
 
-use chrono::{NaiveDate, NaiveDateTime};
 use sql_predicate_vm::backend::{
     Backend, DivisionPrecisionIncrement, MySql, Postgres, ScalarDecimal, ScalarFamily, Value,
     ValueKind,
@@ -10,6 +9,7 @@ use sql_predicate_vm::literals::SqlLiteralParse;
 use sql_predicate_vm::vm::refusal::{ArithmeticOp, EvaluationRefusal};
 use sql_predicate_vm::{catalog, compile, Tri, Vm, VmError};
 use sql_traits::structs::ParserDB;
+use sql_values::postgres::PgTimestamp;
 use sqlparser::dialect::Dialect;
 use sqlparser::parser::Parser;
 
@@ -68,10 +68,8 @@ fn numeric(text: &str) -> Value<Postgres> {
     Value::Decimal(ScalarDecimal::parse_decimal(text).expect("a numeric"))
 }
 
-fn timestamp(year: i32, hour: u32, minute: u32) -> NaiveDateTime {
-    NaiveDate::from_ymd_opt(year, 1, 1)
-        .and_then(|day| day.and_hms_opt(hour, minute, 0))
-        .expect("a timestamp")
+fn timestamp(text: &str) -> Value<Postgres> {
+    Value::Timestamp(sql_values::postgres::parse_timestamp(text).expect("a timestamp"))
 }
 
 #[test]
@@ -136,8 +134,8 @@ fn postgresql_numeric_against_integers_and_doubles() {
 fn postgresql_interval_scaled_by_a_numeric() {
     let cells = [
         ("n", numeric("1.5")),
-        ("ts", Value::Timestamp(timestamp(2026, 0, 0))),
-        ("later", Value::Timestamp(timestamp(2026, 1, 30))),
+        ("ts", timestamp("2026-01-01 00:00:00")),
+        ("later", timestamp("2026-01-01 01:30:00")),
     ];
     assert_eq!(
         postgres("ts + INTERVAL '1 hour' * n = later", &cells),
@@ -145,29 +143,34 @@ fn postgresql_interval_scaled_by_a_numeric() {
     );
 }
 
-/// A timestamp PostgreSQL does not hold is one its server raises on, and
-/// one it holds past what `chrono` carries is left to it.
+/// A result past PostgreSQL's range is one its server raises on, and every
+/// timestamp inside it is computed, the infinities included.
 #[test]
-fn a_timestamp_outside_either_range_is_refused() {
-    let before_postgresql = [
-        ("ts", Value::Timestamp(timestamp(-5000, 0, 0))),
-        ("later", Value::Timestamp(timestamp(2026, 0, 0))),
+fn a_timestamp_result_outside_postgresql_range_is_refused() {
+    let at_the_ends = [
+        ("ts", timestamp("4714-11-24 00:00:00 BC")),
+        ("later", timestamp("294000-01-01 00:00:00")),
     ];
     let out_of_range = |operation| Err(EvaluationRefusal::DatetimeOutOfRange { operation });
     assert_eq!(
-        postgres("ts + INTERVAL '1 day' > later", &before_postgresql),
-        out_of_range(ArithmeticOp::Add)
-    );
-    assert_eq!(
-        postgres("later - ts > INTERVAL '1 day'", &before_postgresql),
+        postgres("ts - INTERVAL '1 day' < later", &at_the_ends),
         out_of_range(ArithmeticOp::Subtract)
     );
-    let near_chrono_end = [("ts", Value::Timestamp(timestamp(262_000, 0, 0)))];
     assert_eq!(
-        postgres("ts + INTERVAL '1000 years' > ts", &near_chrono_end),
-        Err(EvaluationRefusal::DatetimeUnrepresentable {
-            operation: ArithmeticOp::Add
-        })
+        postgres("later - ts > INTERVAL '1 day'", &at_the_ends),
+        out_of_range(ArithmeticOp::Subtract)
+    );
+    let late = [
+        ("ts", timestamp("262000-01-01 00:00:00")),
+        ("later", Value::Timestamp(PgTimestamp::INFINITY)),
+    ];
+    assert_eq!(
+        postgres("ts + INTERVAL '1000 years' > ts", &late),
+        Ok(Tri::True)
+    );
+    assert_eq!(
+        postgres("later + INTERVAL '1 day' > ts", &late),
+        Ok(Tri::True)
     );
 }
 

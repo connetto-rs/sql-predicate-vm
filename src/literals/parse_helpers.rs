@@ -111,10 +111,6 @@ pub fn hex_upper(bytes: &[u8]) -> String {
     out
 }
 
-pub(super) fn parse_uuid(s: &str, sql: &SqlValue) -> Result<uuid::Uuid, CompileError> {
-    uuid::Uuid::parse_str(s).map_err(|e| err_parse(sql, ScalarFamily::Uuid, e))
-}
-
 pub(super) fn parse_uuid_as_string(s: &str, sql: &SqlValue) -> Result<String, CompileError> {
     // Validate the shape before storing as a string so downstream matches
     // do not silently paper over a malformed UUID literal.

@@ -452,6 +452,24 @@ const CASES: &[Case] = &[
     case("NOT (CAST('admin' AS text) = 'user')", &[], True),
     case("(CAST('a' AS text) = 'a') IS NOT NULL", &[], True),
     case("CAST(NULL AS integer) IS NULL", &[], True),
+    case(
+        "u = 'a0ee-bc99-9c0b4ef8-bb6d-6bb9-bd38-0a11'",
+        &[("u", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")],
+        True,
+    ),
+    case("ts = 'infinity'", &[("ts", "infinity")], True),
+    case("dt > DATE '2026-01-01'", &[("dt", "infinity")], True),
+    case(
+        "dt = ANY(ARRAY[DATE '5874897-12-31'])",
+        &[("dt", "5874897-12-31")],
+        True,
+    ),
+    case(
+        "tz < '2026-01-01 00:00:00+00'",
+        &[("tz", "-infinity")],
+        True,
+    ),
+    case("ts + INTERVAL '1 day' > ts", &[("ts", "infinity")], False),
 ];
 
 /// Typed constants whose cast PostgreSQL raises on, each with the SQLSTATE it
@@ -717,7 +735,6 @@ fn a_literal_read_by_the_session_or_the_clock_is_left_to_postgresql() {
         "ts > 'tomorrow'",
         "tz = '2026-12-15 12:45:00'",
         "dt = '01/02/2026'",
-        "ts = 'infinity'",
     ]
     .into_iter()
     .filter_map(|condition| match compiled(condition, &database) {

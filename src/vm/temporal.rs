@@ -2,27 +2,22 @@
 //!
 //! Registration admits these pairs only on the engine that has an interval,
 //! and only those whose answer does not depend on the session's time zone.
-//! A timestamp PostgreSQL answers that `chrono` does not carry, an infinite
-//! one or one past the year 262142, is refused for the row with
-//! [`EvaluationRefusal::DatetimeUnrepresentable`].
 
 use core::any::Any;
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
-use sql_values::postgres::{IntervalError, PgInterval, ShiftError};
+use sql_values::postgres::{
+    IntervalError, PgDate, PgInterval, PgTime, PgTimestamp, PgTimestampTz, ShiftError,
+};
 
 use super::refusal::{ArithmeticOp, EvaluationRefusal};
-use crate::backend::chrono_bridge::{time_from_pg, time_to_pg, timestamp_from_pg, timestamp_to_pg};
 use crate::backend::{Backend, Interval, Value};
 
 /// `a + b` over an interval and a date, time or interval.
 ///
 /// # Errors
 ///
-/// [`EvaluationRefusal::DatetimeOutOfRange`] where PostgreSQL raises,
-/// [`EvaluationRefusal::DatetimeUnrepresentable`] for a timestamp `chrono`
-/// does not carry, and [`EvaluationRefusal::OperandKinds`] for a pair it is
-/// not computed over.
+/// [`EvaluationRefusal::DatetimeOutOfRange`] where PostgreSQL raises, and
+/// [`EvaluationRefusal::OperandKinds`] for a pair it is not computed over.
 pub(super) fn add<B: Backend>(a: Value<B>, b: Value<B>) -> Result<Value<B>, EvaluationRefusal> {
     let operation = ArithmeticOp::Add;
     match (a, b) {
@@ -47,18 +42,23 @@ pub(super) fn subtract<B: Backend>(
     b: Value<B>,
 ) -> Result<Value<B>, EvaluationRefusal> {
     let operation = ArithmeticOp::Subtract;
+    let difference = |difference: Result<PgInterval, ShiftError>| {
+        difference
+            .map(|answer| Value::Interval(Interval::from(answer)))
+            .map_err(|error| refusal(error, operation))
+    };
     match (a, b) {
         (Value::Interval(x), Value::Interval(y)) => {
             interval(x.span().checked_sub(y.span()), operation)
         }
         (other, Value::Interval(span)) => shifted(other, span, true, operation),
         (Value::Timestamp(x), Value::Timestamp(y)) => {
-            let (x, y) = carriers::<NaiveDateTime, _>(&x, &y, operation)?;
-            difference(x, y, operation)
+            let (x, y) = carriers(&x, &y, operation)?;
+            difference(PgInterval::timestamp_difference(x, y))
         }
         (Value::TimestampTz(x), Value::TimestampTz(y)) => {
-            let (x, y) = carriers::<DateTime<Utc>, _>(&x, &y, operation)?;
-            difference(x.naive_utc(), y.naive_utc(), operation)
+            let (x, y) = carriers(&x, &y, operation)?;
+            difference(PgInterval::timestamptz_difference(x, y))
         }
         _ => Err(EvaluationRefusal::OperandKinds { operation }),
     }
@@ -127,20 +127,6 @@ fn interval<B: Backend>(
         })
 }
 
-/// `later - earlier` of two timestamps.
-fn difference<B: Backend>(
-    later: NaiveDateTime,
-    earlier: NaiveDateTime,
-    operation: ArithmeticOp,
-) -> Result<Value<B>, EvaluationRefusal> {
-    let out_of_range = EvaluationRefusal::DatetimeOutOfRange { operation };
-    let later = timestamp_to_pg(&later).ok_or(out_of_range)?;
-    let earlier = timestamp_to_pg(&earlier).ok_or(out_of_range)?;
-    PgInterval::timestamp_difference(later, earlier)
-        .map(|answer| Value::Interval(Interval::from(answer)))
-        .map_err(|error| refusal(error, operation))
-}
-
 /// A date, time or timestamp moved by `span`, forward or back.
 fn shifted<B: Backend>(
     at: Value<B>,
@@ -149,50 +135,47 @@ fn shifted<B: Backend>(
     operation: ArithmeticOp,
 ) -> Result<Value<B>, EvaluationRefusal> {
     let span = span.span();
-    // A carrier outside PostgreSQL's range is one the server raises on, and
-    // a result `chrono` does not carry is one it answers.
-    let out_of_range = EvaluationRefusal::DatetimeOutOfRange { operation };
-    let unrepresentable = EvaluationRefusal::DatetimeUnrepresentable { operation };
-    // A time moves by the clock alone, so months and days that cannot be
-    // negated never refuse it.
-    if let Value::Time(at) = at {
-        let at = carrier::<NaiveTime, _>(&at, operation)?;
-        let at = time_to_pg(&at).ok_or(out_of_range)?;
-        let moved = if subtract {
-            span.subtract_from_time(at)
-        } else {
-            span.add_to_time(at)
-        };
-        let moved = moved.map_err(|error| refusal(error, operation))?;
-        let moved = time_from_pg(moved).ok_or(unrepresentable)?;
-        return same::<B::Time, _>(moved, operation).map(Value::Time);
-    }
-    let shift = |at: NaiveDateTime| {
-        let at = timestamp_to_pg(&at).ok_or(out_of_range)?;
+    let shift = |at: PgTimestamp| {
         if subtract {
             span.subtract_from_timestamp(at)
         } else {
             span.add_to_timestamp(at)
         }
         .map_err(|error| refusal(error, operation))
-        .and_then(|moved| timestamp_from_pg(moved).ok_or(unrepresentable))
     };
     match at {
+        // A time moves by the clock alone, so months and days that cannot be
+        // negated never refuse it.
+        Value::Time(at) => {
+            let at = carrier::<PgTime, _>(&at, operation)?;
+            let moved = if subtract {
+                span.subtract_from_time(at)
+            } else {
+                span.add_to_time(at)
+            };
+            let moved = moved.map_err(|error| refusal(error, operation))?;
+            same(moved, operation).map(Value::Time)
+        }
         Value::Timestamp(at) => {
-            let moved = shift(naive::<B>(&at, operation)?)?;
-            same::<B::Timestamp, _>(moved, operation).map(Value::Timestamp)
+            let moved = shift(carrier(&at, operation)?)?;
+            same(moved, operation).map(Value::Timestamp)
         }
         // A date moves as the timestamp at its midnight, and answers one.
         Value::Date(day) => {
-            let day = carrier::<NaiveDate, _>(&day, operation)?;
-            let moved = shift(day.and_time(NaiveTime::MIN))?;
-            same::<B::Timestamp, _>(moved, operation).map(Value::Timestamp)
+            let midnight = carrier::<PgDate, _>(&day, operation)?
+                .to_timestamp()
+                .map_err(|_| EvaluationRefusal::DatetimeOutOfRange { operation })?;
+            same(shift(midnight)?, operation).map(Value::Timestamp)
         }
         // Only an interval without months or days is admitted, whose result
-        // no time zone moves.
+        // no time zone moves, so the instant moves as its UTC wall clock.
         Value::TimestampTz(at) if span.months == 0 && span.days == 0 => {
-            let moved = shift(instant::<B>(&at, operation)?.naive_utc())?;
-            same::<B::TimestampTz, _>(moved.and_utc(), operation).map(Value::TimestampTz)
+            let out_of_range = EvaluationRefusal::DatetimeOutOfRange { operation };
+            let instant = carrier::<PgTimestampTz, _>(&at, operation)?;
+            let wall = PgTimestamp::from_pg_micros(instant.pg_micros()).ok_or(out_of_range)?;
+            let moved =
+                PgTimestampTz::from_pg_micros(shift(wall)?.pg_micros()).ok_or(out_of_range)?;
+            same(moved, operation).map(Value::TimestampTz)
         }
         _ => Err(EvaluationRefusal::OperandKinds { operation }),
     }
@@ -209,7 +192,7 @@ const fn refusal(error: ShiftError, operation: ArithmeticOp) -> EvaluationRefusa
     }
 }
 
-/// A backend's carrier read as the `chrono` type PostgreSQL's carries.
+/// A backend's carrier read as the sql-values type PostgreSQL's carries.
 fn carrier<T: Any + Copy, C: Any>(
     value: &C,
     operation: ArithmeticOp,
@@ -220,33 +203,16 @@ fn carrier<T: Any + Copy, C: Any>(
         .ok_or(EvaluationRefusal::OperandKinds { operation })
 }
 
-/// Two carriers of one type read as the `chrono` type PostgreSQL's carries.
+/// Two carriers of one type read as the sql-values type PostgreSQL's carries.
 fn carriers<T: Any + Copy, C: Any>(
     x: &C,
     y: &C,
     operation: ArithmeticOp,
 ) -> Result<(T, T), EvaluationRefusal> {
-    let read = |value: &C| (value as &dyn Any).downcast_ref::<T>().copied();
-    read(x)
-        .zip(read(y))
-        .ok_or(EvaluationRefusal::OperandKinds { operation })
+    Ok((carrier(x, operation)?, carrier(y, operation)?))
 }
 
-fn naive<B: Backend>(
-    value: &B::Timestamp,
-    operation: ArithmeticOp,
-) -> Result<NaiveDateTime, EvaluationRefusal> {
-    carrier::<NaiveDateTime, _>(value, operation)
-}
-
-fn instant<B: Backend>(
-    value: &B::TimestampTz,
-    operation: ArithmeticOp,
-) -> Result<DateTime<Utc>, EvaluationRefusal> {
-    carrier::<DateTime<Utc>, _>(value, operation)
-}
-
-/// A `chrono` result as the backend's own carrier of it.
+/// A sql-values result as the backend's own carrier of it.
 fn same<C: Any + Clone, T: Any>(value: T, operation: ArithmeticOp) -> Result<C, EvaluationRefusal> {
     (&value as &dyn Any)
         .downcast_ref::<C>()
