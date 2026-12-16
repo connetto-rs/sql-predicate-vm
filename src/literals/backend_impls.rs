@@ -139,10 +139,27 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> SqlLiteralParse for Postg
         })
     }
 
-    fn typed_constant(
+    const FOLDS_CONSTANTS: bool = true;
+
+    fn typed_constant<DB: sql_traits::prelude::DatabaseLike>(
         constant: &sqlparser::ast::Expr,
+        database: &DB,
     ) -> Result<super::TypedConstant<Self>, CompileError> {
-        super::typed_constant::postgres::<V>(constant)
+        super::typed_constant::postgres::<V, DB>(constant, database)
+    }
+
+    fn constant_elements<DB: sql_traits::prelude::DatabaseLike>(
+        constant: &sqlparser::ast::Expr,
+        database: &DB,
+    ) -> Result<super::ConstantElements<Self>, CompileError> {
+        super::typed_constant::postgres_elements::<V, DB>(constant, database)
+    }
+
+    fn folds_constant<DB: sql_traits::prelude::DatabaseLike>(
+        constant: &sqlparser::ast::Expr,
+        database: &DB,
+    ) -> bool {
+        super::typed_constant::folds(constant, database)
     }
 }
 

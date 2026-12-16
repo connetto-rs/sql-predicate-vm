@@ -101,8 +101,8 @@ fn comparison_target<B: Backend + SqlLiteralParse, DB: DatabaseLike>(
         return Ok(kind);
     }
     let typed = |side: &Expr| {
-        is_typed_constant(side)
-            .then(|| B::typed_constant(side).map(|(kind, _)| kind))
+        is_folded_constant::<B>(side)
+            .then(|| B::typed_constant(side, database).map(|(kind, _)| kind))
             .transpose()
     };
     if let Some(kind) = agreeing_kind::<B>(typed(left)?, typed(right)?)? {
@@ -252,7 +252,7 @@ fn refuse_foreign_constant<B: Backend>(
 /// column. PostgreSQL has no operator between an enumerated type and
 /// another, and compares a `char(n)` with a `text` constant as `text`, with
 /// its padding dropped, where the column's own comparison keeps it.
-fn refuse_constant_beside_column<B: Backend, DB: DatabaseLike>(
+fn refuse_constant_beside_column<B: SqlLiteralParse, DB: DatabaseLike>(
     tested: &Expr,
     constant: &Expr,
     table_id: TableId,
@@ -260,7 +260,7 @@ fn refuse_constant_beside_column<B: Backend, DB: DatabaseLike>(
 ) -> Result<(), CompileError> {
     use crate::backend::{DeclaredType, TextWidth};
 
-    if !is_typed_constant(constant) {
+    if !is_folded_constant::<B>(constant) {
         return Ok(());
     }
     let declared = resolve_column_ref::<B, DB>(value_column(tested), table_id, database)
@@ -409,8 +409,8 @@ where
             value: SqlValue::Boolean(_),
             ..
         })
-    ) || (is_typed_constant(bare)
-        && B::typed_constant(bare)?.0 == ScalarFamily::Bool.into());
+    ) || (is_folded_constant::<B>(bare)
+        && B::typed_constant(bare, database)?.0 == ScalarFamily::Bool.into());
     if !truth {
         return Err(CompileError::UnsupportedSql(
             "a value that is not boolean, read as a condition".to_string(),
@@ -654,6 +654,14 @@ where
     }
 
     match expr {
+        // A typed constant keeps the type PostgreSQL folds it to, so
+        // `qty = CAST('1.5' AS numeric)` compares numerics.
+        constant if is_folded_constant::<B>(constant) => {
+            let (kind, value) = B::typed_constant(constant, database)?;
+            refuse_foreign_constant::<B>(kind, target.kind)?;
+            out.push(Instruction::PushLiteral(value));
+        }
+
         // Binary Operations
         Expr::BinaryOp { left, op, right } => {
             match op {
@@ -748,7 +756,7 @@ where
                             | BinaryOperator::Multiply
                             | BinaryOperator::Divide
                             | BinaryOperator::Modulo
-                    ) && (is_typed_constant(left) || is_typed_constant(right))
+                    ) && (is_folded_constant::<B>(left) || is_folded_constant::<B>(right))
                     {
                         return Err(CompileError::UnsupportedSql(
                             "arithmetic over a typed constant is not served in process".to_string(),
@@ -961,14 +969,6 @@ where
             out.push(Instruction::LoadColumn(col_id));
         }
 
-        // A typed constant keeps the type it names, as PostgreSQL types it, so
-        // `qty = CAST('1.5' AS numeric)` compares numerics.
-        Expr::Cast { .. } | Expr::TypedString(_) if is_typed_constant(expr) => {
-            let (kind, value) = B::typed_constant(expr)?;
-            refuse_foreign_constant::<B>(kind, target.kind)?;
-            out.push(Instruction::PushLiteral(value));
-        }
-
         // Literals
         Expr::Value(val) => {
             let value = B::parse_literal_beside(&val.value, target.kind, target.beside)?;
@@ -1037,8 +1037,8 @@ where
                         tested_width,
                     )?),
                     // A set holds one kind, so a constant of another is not served.
-                    item if is_typed_constant(item) => {
-                        let (kind, value) = B::typed_constant(item)?;
+                    item if is_folded_constant::<B>(item) => {
+                        let (kind, value) = B::typed_constant(item, database)?;
                         if kind != list_target {
                             return Err(CompileError::UnsupportedSql(format!(
                                 "the constant {item} is not of the kind IN compares, \
@@ -1247,7 +1247,8 @@ where
             // A negated caller comparison is refused for its own reason: the
             // negation admits every other subscriber, including through a NULL
             // cell that SQL's three-valued logic admits for nobody.
-            if matches!(op, UnaryOperator::Not) && shape::contains_caller_comparison(inner) {
+            if matches!(op, UnaryOperator::Not) && contains_lifted_caller::<B, DB>(inner, database)
+            {
                 return Err(negated_caller_refusal());
             }
 
@@ -1362,6 +1363,40 @@ where
             compile_expr_recursive::<B, DB>(inner, table_id, database, out, depth + 1, target)?;
         }
 
+        // `= ANY` and `<> ALL` over a constant array compare with its elements,
+        // and a set still reading the session is a caller term.
+        Expr::AnyOp {
+            left,
+            compare_op: BinaryOperator::Eq,
+            right,
+            ..
+        } if is_folded_constant::<B>(right) => {
+            if !caller_term::<B, DB>(expr, table_id, database, out)? {
+                compile_constant_membership::<B, DB>(
+                    (left, right),
+                    false,
+                    table_id,
+                    database,
+                    out,
+                    depth,
+                )?;
+            }
+        }
+        Expr::AllOp {
+            left,
+            compare_op: BinaryOperator::NotEq,
+            right,
+        } if is_folded_constant::<B>(right) => {
+            compile_constant_membership::<B, DB>(
+                (left, right),
+                true,
+                table_id,
+                database,
+                out,
+                depth,
+            )?;
+        }
+
         // `= ANY(<call>)` is a caller comparison over a set or nothing SubQL runs.
         Expr::AnyOp { .. } => {
             if !caller_term::<B, DB>(expr, table_id, database, out)? {
@@ -1372,6 +1407,85 @@ where
         _ => return Err(unsupported_expression(expr)),
     }
 
+    Ok(())
+}
+
+/// Whether `expr` is a typed constant this backend folds, as
+/// [`is_typed_constant`] recognises it.
+fn is_folded_constant<B: SqlLiteralParse>(expr: &Expr) -> bool {
+    B::FOLDS_CONSTANTS && is_typed_constant(expr)
+}
+
+/// Whether `expr` compares a column with a call naming the caller. A call
+/// the backend folds is a constant instead.
+fn is_lifted_caller<B: SqlLiteralParse, DB: DatabaseLike>(expr: &Expr, database: &DB) -> bool {
+    shape::caller_comparison_sides(expr).is_some_and(|(_, call)| !B::folds_constant(call, database))
+}
+
+/// Whether a comparison [`is_lifted_caller`] lifts lies anywhere in `expr`.
+fn contains_lifted_caller<B: SqlLiteralParse, DB: DatabaseLike>(
+    expr: &Expr,
+    database: &DB,
+) -> bool {
+    shape::contains_matching(expr, &|inner| is_lifted_caller::<B, DB>(inner, database))
+}
+
+/// Lower `tested = ANY(constant)`, or `tested <> ALL(constant)` when
+/// `negated`, over the elements of the constant array.
+///
+/// An empty array answers `false` for `= ANY` and `true` for `<> ALL` on
+/// every row, a `NULL` tested value included, and a `NULL` array answers
+/// `NULL`.
+fn compile_constant_membership<B, DB>(
+    (tested, constant): (&Expr, &Expr),
+    negated: bool,
+    table_id: TableId,
+    database: &DB,
+    out: &mut Compiling<B>,
+    depth: usize,
+) -> Result<(), CompileError>
+where
+    B: Backend + SqlLiteralParse,
+    DB: DatabaseLike,
+{
+    let keyword = if negated { "<> ALL" } else { "= ANY" };
+    refuse_condition_operand(tested)?;
+    let target = tested_side_kind::<B, DB>(tested, table_id, database, depth, keyword)?;
+    refuse_constant_beside_column::<B, DB>(tested, constant, table_id, database)?;
+    let (kind, literals) = B::constant_elements(constant, database)?;
+    if kind != target {
+        return Err(CompileError::UnsupportedSql(format!(
+            "the elements of {constant} are not of the kind {keyword} compares, {target:?}"
+        )));
+    }
+    let Some(literals) = literals else {
+        out.push(Instruction::PushLiteral(Value::Null));
+        out.push(Instruction::Truth);
+        return Ok(());
+    };
+    if literals.is_empty() {
+        out.push(Instruction::PushLiteral(B::parse_literal(
+            &SqlValue::Boolean(negated),
+            ScalarFamily::Bool.into(),
+        )?));
+        out.push(Instruction::Truth);
+        return Ok(());
+    }
+    compile_expr_recursive::<B, DB>(tested, table_id, database, out, depth + 1, target.into())?;
+    let comparison = out.comparison_for(
+        tested,
+        constant,
+        table_id,
+        database,
+        crate::backend::TextOperation::Equality,
+    )?;
+    out.push(Instruction::In {
+        literals,
+        comparison,
+    });
+    if negated {
+        out.push(Instruction::Not);
+    }
     Ok(())
 }
 
@@ -1388,11 +1502,12 @@ fn unsupported_expression(expr: &Expr) -> CompileError {
 /// Emit a term slot for `expr` when it compares a column of the subscribed
 /// table to the caller, and report whether it did.
 ///
-/// Recognised structurally, so every caller accepts the same filters. Dispatch reads the compared
-/// column off the changed row, and the caller's values the request states are
-/// what the term admits. Whether the call names the caller, and whether it
-/// names one value or a set, is registration's question, answered by the
-/// deployment.
+/// Recognised structurally, a call the backend folds being a constant
+/// instead, so every caller accepts the same filters. Dispatch reads the
+/// compared column off the changed row, and the caller's values the request
+/// states are what the term admits. Whether the call names the caller, and
+/// whether it names one value or a set, is registration's question, answered
+/// by the deployment.
 fn caller_term<B, DB>(
     expr: &Expr,
     table_id: TableId,
@@ -1403,9 +1518,12 @@ where
     B: Backend + SqlLiteralParse,
     DB: DatabaseLike,
 {
-    let Some((column, _)) = shape::caller_comparison_sides(expr) else {
+    let Some((column, call)) = shape::caller_comparison_sides(expr) else {
         return Ok(false);
     };
+    if B::folds_constant(call, database) {
+        return Ok(false);
+    }
     let Some(column) = resolve_column_ref::<B, DB>(column, table_id, database) else {
         return Ok(false);
     };
@@ -1887,8 +2005,13 @@ fn refuse_condition_operand(operand: &Expr) -> Result<(), CompileError> {
 /// Either can negate what it wraps, as `IS NOT TRUE` and `IS DISTINCT FROM
 /// true` do, which is the subtraction `NOT` over a term is refused for, and a
 /// term answers per subscriber rather than as one value.
-fn refuse_term_operand(operand: &Expr) -> Result<(), CompileError> {
-    if shape::contains_membership_subquery(operand) || shape::contains_caller_comparison(operand) {
+fn refuse_term_operand<B: SqlLiteralParse, DB: DatabaseLike>(
+    operand: &Expr,
+    database: &DB,
+) -> Result<(), CompileError> {
+    if shape::contains_membership_subquery(operand)
+        || contains_lifted_caller::<B, DB>(operand, database)
+    {
         return Err(CompileError::UnsupportedSql(
             "A membership subquery or a comparison to the caller under a truth test (IS TRUE, \
              IS FALSE, IS UNKNOWN) or a null-safe equality is not supported. SubQL serves the \
@@ -1918,7 +2041,7 @@ where
     B: Backend + SqlLiteralParse,
     DB: DatabaseLike,
 {
-    refuse_term_operand(condition)?;
+    refuse_term_operand::<B, DB>(condition, database)?;
     if value == Tri::Unknown && !B::READS_IS_UNKNOWN {
         return Err(CompileError::UnsupportedSql(
             "`IS [NOT] UNKNOWN` is not a truth test on this engine, which reads `UNKNOWN` as a \
@@ -1936,6 +2059,7 @@ where
     )?;
     if !out.out.last().is_some_and(instruction_is_tri_typed)
         && !is_boolean_column::<B, DB>(condition, table_id, database)
+        && !is_folded_constant::<B>(condition)
     {
         return Err(CompileError::UnsupportedSql(
             "a truth test is served over a condition or a boolean column, and the engines \
@@ -1965,16 +2089,23 @@ where
     B: Backend + SqlLiteralParse,
     DB: DatabaseLike,
 {
-    compile_expr_recursive::<B, DB>(
-        operand,
-        table_id,
-        database,
-        out,
-        depth + 1,
-        ScalarFamily::String.into(),
-    )?;
+    // A typed constant of any type is tested as the value it folds to.
+    if is_folded_constant::<B>(operand) {
+        out.push(Instruction::PushLiteral(
+            B::typed_constant(operand, database)?.1,
+        ));
+    } else {
+        compile_expr_recursive::<B, DB>(
+            operand,
+            table_id,
+            database,
+            out,
+            depth + 1,
+            ScalarFamily::String.into(),
+        )?;
+    }
     if out.out.last().is_some_and(instruction_is_tri_typed) {
-        refuse_term_operand(operand)?;
+        refuse_term_operand::<B, DB>(operand, database)?;
         out.push(Instruction::IsTruth {
             value: Tri::Unknown,
             negated,
@@ -2015,8 +2146,8 @@ where
             B::NULL_SAFE_EQUALITY.spelling()
         )));
     }
-    refuse_term_operand(left)?;
-    refuse_term_operand(right)?;
+    refuse_term_operand::<B, DB>(left, database)?;
+    refuse_term_operand::<B, DB>(right, database)?;
     refuse_condition_operand(left)?;
     refuse_condition_operand(right)?;
     refuse_literal_foreign_to_coalesce::<B, DB>(left, right, table_id, database)?;

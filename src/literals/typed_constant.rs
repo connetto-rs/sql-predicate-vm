@@ -1,250 +1,252 @@
-//! Typed constants, a cast of a literal or of `NULL` to a type, as
-//! `CAST('1.5' AS numeric)`, `'1.5'::numeric` or `numeric '1.5'`, which
-//! PostgreSQL folds to a value of that type before it compares it.
+//! Typed constants, column-free expressions PostgreSQL folds to a value.
+//!
+//! A typed constant holds a cast, a typed literal, a call or an array, as
+//! `CAST('1.5' AS numeric)`, `numeric '1.5'` or
+//! `string_to_array('1,2', ',')::integer[]`. sqlparser-expr-eval folds them
+//! over the catalog sql-traits reads.
 
 use crate::backend::{chrono_bridge, PgVersion, Postgres, ScalarFamily, Value};
-use crate::compile::shape::MAX_EXPR_DEPTH;
+use crate::compile::shape::{plain_call_arguments, MAX_EXPR_DEPTH};
 use crate::CompileError;
 use alloc::format;
 use alloc::string::ToString;
-use sql_values::postgres::{cast_literal, cast_value, BuiltinType, CastError, CastValue, Literal};
-use sqlparser::ast::{CastKind, Expr, TypedString, UnaryOperator, Value as SqlValue};
+use alloc::vec::Vec;
+use sql_traits::prelude::{DatabaseLike, IdentifierCase};
+use sql_traits::structs::{CatalogType, ExpressionScope, SemanticProofs};
+use sql_values::postgres::{BuiltinType, PgValue};
+use sqlparser::ast::{
+    CastKind, Expr, FunctionArg, FunctionArgExpr, TypedString, Value as SqlValue,
+};
+use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser_expr_eval::{evaluate, Evaluation, Guarantees, PostgreSqlOptions, Type};
 
-/// `expr` without the parentheses around it.
-fn unparenthesized(mut expr: &Expr) -> &Expr {
-    while let Expr::Nested(inner) = expr {
-        expr = inner;
-    }
-    expr
+/// Whether `expr` reads no column and holds a cast, a typed literal, a call
+/// or an array constructor.
+#[must_use]
+pub fn is_typed_constant(expr: &Expr) -> bool {
+    typed_within(expr, 0) == Some(true)
 }
 
-/// The digits of a negated number constant, `-1.5` or `-(1.5)`.
-fn negated_number(expr: &Expr) -> Option<&str> {
-    let Expr::UnaryOp {
-        op: UnaryOperator::Minus,
-        expr,
-    } = expr
-    else {
+/// `None` when `expr` reads a column or holds a form [`is_typed_constant`]
+/// does not read, and otherwise whether it holds a cast, a typed literal, a
+/// call or an array constructor, at nesting `depth`.
+fn typed_within(expr: &Expr, depth: usize) -> Option<bool> {
+    if depth > MAX_EXPR_DEPTH {
         return None;
-    };
-    match unparenthesized(expr) {
-        Expr::Value(literal) => match &literal.value {
-            SqlValue::Number(digits, _) => Some(digits),
-            _ => None,
-        },
+    }
+    let typed = |inner: &Expr| typed_within(inner, depth + 1);
+    match expr {
+        Expr::Value(literal) => {
+            (!matches!(literal.value, SqlValue::Placeholder(_))).then_some(false)
+        }
+        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => typed(inner),
+        Expr::BinaryOp { left, right, .. } => Some(typed(left)? | typed(right)?),
+        Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            expr: inner,
+            format: None,
+            ..
+        } => typed(inner).map(|_| true),
+        Expr::TypedString(TypedString {
+            uses_odbc_syntax: false,
+            ..
+        }) => Some(true),
+        Expr::Array(array) => array
+            .elem
+            .iter()
+            .try_for_each(|element| typed(element).map(drop))
+            .map(|()| true),
+        Expr::Function(function) => plain_call_arguments(function)?
+            .iter()
+            .try_for_each(|argument| match argument {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(inner)) => typed(inner).map(drop),
+                _ => None,
+            })
+            .map(|()| true),
         _ => None,
     }
 }
 
-/// Whether `expr`, parentheses aside, is a typed constant, `CAST(x AS t)` or
-/// `x::t` over a literal, `NULL` or another typed constant, or `t 'x'`.
-#[must_use]
-pub fn is_typed_constant(expr: &Expr) -> bool {
-    typed_constant_within(expr, 0)
+/// A typed constant PostgreSQL folds to one value or to `NULL`.
+struct Folded {
+    /// The constant's type, `None` for a type outside `pg_catalog`.
+    data_type: Option<BuiltinType>,
+    /// The type of the constant's elements when it is an array.
+    element: Option<BuiltinType>,
+    /// What the evaluator folds the constant to.
+    evaluation: Evaluation<CatalogType>,
 }
 
-/// [`is_typed_constant`] at nesting `depth`.
-fn typed_constant_within(expr: &Expr, depth: usize) -> bool {
-    if depth > MAX_EXPR_DEPTH {
-        return false;
-    }
-    match unparenthesized(expr) {
-        Expr::Cast {
-            kind: CastKind::Cast | CastKind::DoubleColon,
-            expr: operand,
-            format: None,
-            ..
-        } => {
-            let operand = unparenthesized(operand);
-            matches!(operand, Expr::Value(_))
-                || negated_number(operand).is_some()
-                || typed_constant_within(operand, depth + 1)
-        }
-        Expr::TypedString(TypedString {
-            uses_odbc_syntax: false,
-            ..
-        }) => true,
-        _ => false,
+impl Folded {
+    /// The value, `None` for `NULL`.
+    fn value(&self) -> Option<&PgValue> {
+        self.evaluation.constant()
     }
 }
 
-/// The type `data_type` names, refusing one PostgreSQL reads a constant of
-/// under the session `TimeZone`, which the compiler is not given.
-fn target_type(data_type: &sqlparser::ast::DataType) -> Result<BuiltinType, CompileError> {
-    match sqlparser_expr_eval::builtin_type(data_type) {
-        Some(BuiltinType::TimestampTz(_) | BuiltinType::TimeTz(_)) => {
-            Err(CompileError::UnsupportedSql(format!(
-                "a constant of type {data_type} is read under the session TimeZone"
-            )))
-        }
-        Some(target) => Ok(target),
-        None => Err(CompileError::UnsupportedSql(format!(
-            "a constant of type {data_type} is not folded in process"
-        ))),
-    }
-}
-
-/// The text of a quoted literal.
-fn quoted(literal: &SqlValue) -> Result<&str, CompileError> {
-    super::parse_helpers::quoted_string(literal).ok_or_else(|| {
-        CompileError::UnsupportedSql(format!("the literal {literal} is not folded in process"))
-    })
-}
-
-/// The error PostgreSQL 18 raises where a cast raises `error`.
-fn raised(error: CastError) -> CompileError {
-    use sql_values::postgres::JsonbError;
-    use sqlstate::pg;
-
-    let sqlstate = match error {
-        CastError::InvalidInputSyntax(
-            BuiltinType::Date
-            | BuiltinType::Time(_)
-            | BuiltinType::Timestamp(_)
-            | BuiltinType::Interval(_),
-        ) => pg::INVALID_DATETIME_FORMAT,
-        CastError::Jsonb(JsonbError::CodePointZero) => pg::UNTRANSLATABLE_CHARACTER,
-        CastError::InvalidInputSyntax(_) | CastError::Jsonb(_) => pg::INVALID_TEXT_REPRESENTATION,
-        CastError::ValueOutOfRange(_)
-        | CastError::OutOfRange(_)
-        | CastError::NumericFieldOverflow
-        | CastError::NumericFormatOverflow => pg::NUMERIC_VALUE_OUT_OF_RANGE,
-        CastError::CannotConvertNaN(_) | CastError::CannotConvertInfinity(_) => {
-            pg::FEATURE_NOT_SUPPORTED
-        }
-        CastError::DateTimeFieldOutOfRange
-        | CastError::DateOutOfRange
-        | CastError::TimestampOutOfRange
-        | CastError::DateOutOfRangeForTimestamp
-        | CastError::IntervalOutOfRange
-        | CastError::CannotConvertInfiniteIntervalToTime => pg::DATETIME_FIELD_OVERFLOW,
-        CastError::TimeZoneDisplacementOutOfRange => pg::INVALID_TIME_ZONE_DISPLACEMENT_VALUE,
-        CastError::IntervalFieldValueOutOfRange => pg::INTERVAL_FIELD_OVERFLOW,
-        CastError::CannotCast { .. } => pg::CANNOT_COERCE,
-        CastError::CannotCastJsonb { .. } => pg::INVALID_PARAMETER_VALUE,
-        _ => {
-            return CompileError::UnsupportedSql(format!(
-                "a constant whose cast fails with {error} is not folded in process"
-            ))
-        }
+/// What PostgreSQL 18 folds `constant` to, a typed constant reading the
+/// catalog of `database`.
+fn fold<DB: DatabaseLike>(constant: &Expr, database: &DB) -> Result<Folded, CompileError> {
+    let not_folded = |error: &dyn core::fmt::Display| {
+        CompileError::UnsupportedSql(format!("the constant {constant} is not folded, {error}"))
     };
-    CompileError::ConstantRaises {
-        engine: "PostgreSQL",
-        sqlstate,
-        message: error.to_string(),
-    }
-}
-
-/// The type and the value PostgreSQL 18 folds `constant` to, `None` for a
-/// typed `NULL`.
-fn fold(constant: &Expr, depth: usize) -> Result<(BuiltinType, Option<CastValue>), CompileError> {
-    if depth > MAX_EXPR_DEPTH {
-        return Err(CompileError::UnsupportedSql(
-            "Expression nesting too deep".to_string(),
+    let mut proofs = SemanticProofs::for_expression(
+        constant,
+        &ExpressionScope::Empty,
+        database,
+        IdentifierCase::Folded,
+    )
+    .map_err(|error| not_folded(&error))?;
+    let mut view = proofs.view();
+    let evaluation = evaluate(
+        constant,
+        &PostgreSqlDialect {},
+        &PostgreSqlOptions::default(),
+        &mut view,
+        &Guarantees::new(),
+    )
+    .map_err(|error| not_folded(&error))?;
+    if evaluation.always_raises() {
+        return Err(evaluation.raises().sqlstate().map_or_else(
+            || {
+                CompileError::UnsupportedSql(format!(
+                    "the constant {constant} raises an error whose SQLSTATE is not folded in process"
+                ))
+            },
+            |sqlstate| CompileError::ConstantRaises {
+                engine: "PostgreSQL",
+                sqlstate,
+                constant: constant.to_string(),
+            },
         ));
     }
-    match unparenthesized(constant) {
-        Expr::Cast {
-            kind: CastKind::Cast | CastKind::DoubleColon,
-            expr: operand,
-            data_type,
-            format: None,
-        } => {
-            let target = target_type(data_type)?;
-            let operand = unparenthesized(operand);
-            let value = if let Some(digits) = negated_number(operand) {
-                Some(cast_literal(Literal::Number(&format!("-{digits}")), target))
-            } else if let Expr::Value(literal) = operand {
-                match &literal.value {
-                    SqlValue::Null => None,
-                    SqlValue::Number(digits, _) => {
-                        Some(cast_literal(Literal::Number(digits), target))
-                    }
-                    SqlValue::Boolean(truth) => {
-                        cast_value(CastValue::Boolean(*truth), target).transpose()
-                    }
-                    other => Some(cast_literal(Literal::Quoted(quoted(other)?), target)),
-                }
-            } else {
-                fold(operand, depth + 1)?
-                    .1
-                    .and_then(|value| cast_value(value, target).transpose())
-            };
-            Ok((target, value.transpose().map_err(raised)?))
-        }
-        Expr::TypedString(TypedString {
-            data_type,
-            value,
-            uses_odbc_syntax: false,
-        }) => {
-            let target = target_type(data_type)?;
-            let value = cast_literal(Literal::Quoted(quoted(&value.value)?), target);
-            Ok((target, Some(value.map_err(raised)?)))
-        }
-        other => Err(CompileError::UnsupportedSql(format!(
-            "{other} is not a typed constant"
-        ))),
+    if !evaluation.is_always_null() && evaluation.constant().is_none() {
+        return Err(CompileError::UnsupportedSql(format!(
+            "the constant {constant} is not folded to one value in process"
+        )));
     }
-}
-
-/// The family the VM compares a value of `target` in, or `None` for a type
-/// it does not compare.
-const fn compared_family(target: BuiltinType) -> Option<ScalarFamily> {
-    Some(match target {
-        BuiltinType::Boolean => ScalarFamily::Bool,
-        BuiltinType::Smallint | BuiltinType::Integer | BuiltinType::Bigint => ScalarFamily::Int,
-        BuiltinType::Numeric(_) => ScalarFamily::Decimal,
-        BuiltinType::DoublePrecision => ScalarFamily::Float,
-        BuiltinType::Text | BuiltinType::Varchar(_) => ScalarFamily::String,
-        BuiltinType::Date => ScalarFamily::Date,
-        BuiltinType::Timestamp(_) => ScalarFamily::Timestamp,
-        BuiltinType::Time(_) => ScalarFamily::Time,
-        BuiltinType::Interval(_) => ScalarFamily::Interval,
-        BuiltinType::Jsonb => ScalarFamily::Jsonb,
-        BuiltinType::Uuid => ScalarFamily::Uuid,
-        _ => return None,
+    let builtin = |data_type: Option<&Type<CatalogType>>| match data_type {
+        Some(Type::Builtin(builtin)) => Some(*builtin),
+        _ => None,
+    };
+    let element = evaluation
+        .ty()
+        .and_then(|data_type| data_type.element(&view));
+    Ok(Folded {
+        data_type: builtin(evaluation.ty()),
+        element: builtin(element.as_ref()),
+        evaluation,
     })
 }
 
-/// [`crate::literals::SqlLiteralParse::typed_constant`] for PostgreSQL.
-pub(super) fn postgres<V: PgVersion + 'static>(
+/// Whether PostgreSQL 18 folds `constant`, an expression reading no column,
+/// to one value, to `NULL` or to an error, over the catalog of `database`.
+pub(crate) fn folds<DB: DatabaseLike>(constant: &Expr, database: &DB) -> bool {
+    !matches!(
+        fold(constant, database),
+        Err(CompileError::UnsupportedSql(_))
+    )
+}
+
+/// The family the VM compares a value of `data_type` in, refusing a type it does
+/// not compare.
+fn compared_family(
     constant: &Expr,
-) -> Result<super::TypedConstant<Postgres<V>>, CompileError> {
+    data_type: Option<BuiltinType>,
+) -> Result<ScalarFamily, CompileError> {
+    Ok(match data_type {
+        Some(BuiltinType::Boolean) => ScalarFamily::Bool,
+        Some(BuiltinType::Smallint | BuiltinType::Integer | BuiltinType::Bigint) => {
+            ScalarFamily::Int
+        }
+        Some(BuiltinType::Numeric(_)) => ScalarFamily::Decimal,
+        Some(BuiltinType::DoublePrecision) => ScalarFamily::Float,
+        Some(BuiltinType::Text | BuiltinType::Varchar(_)) => ScalarFamily::String,
+        Some(BuiltinType::Date) => ScalarFamily::Date,
+        Some(BuiltinType::Timestamp(_)) => ScalarFamily::Timestamp,
+        Some(BuiltinType::Time(_)) => ScalarFamily::Time,
+        Some(BuiltinType::Interval(_)) => ScalarFamily::Interval,
+        Some(BuiltinType::Jsonb) => ScalarFamily::Jsonb,
+        Some(BuiltinType::Uuid) => ScalarFamily::Uuid,
+        _ => {
+            return Err(CompileError::UnsupportedSql(format!(
+                "the constant {constant} is of a type not compared in process"
+            )))
+        }
+    })
+}
+
+/// `value`, an element of `constant` or the constant itself, as the VM
+/// carries it.
+fn carried<V: PgVersion + 'static>(
+    constant: &Expr,
+    value: Option<&PgValue>,
+) -> Result<Value<Postgres<V>>, CompileError> {
     use super::SqlLiteralParse;
 
-    let (target, value) = fold(constant, 0)?;
-    let family = compared_family(target).ok_or_else(|| {
-        CompileError::UnsupportedSql(format!(
-            "a constant of type {target} is not compared in process"
-        ))
-    })?;
     let Some(value) = value else {
-        return Ok((family.into(), Value::Null));
+        return Ok(Value::Null);
     };
     let carried = match value {
-        CastValue::Boolean(truth) => Some(Value::Bool(truth)),
-        CastValue::Smallint(int) => Some(Value::Int(int.into())),
-        CastValue::Integer(int) => Some(Value::Int(int.into())),
-        CastValue::Bigint(int) => Some(Value::Int(int)),
-        CastValue::Numeric(numeric) => Some(Value::Decimal(numeric)),
-        CastValue::Float8(float) => Some(Value::Float(float.value())),
-        CastValue::Text(text) => Some(Value::String(text)),
-        CastValue::Date(date) => chrono_bridge::date_from_pg(date).map(Value::Date),
-        CastValue::Timestamp(at) => chrono_bridge::timestamp_from_pg(at).map(Value::Timestamp),
-        CastValue::Time(time) => chrono_bridge::time_from_pg(time).map(Value::Time),
-        CastValue::Interval(span) => Some(Value::Interval(span.into())),
-        CastValue::Uuid(id) => Some(Value::Uuid(uuid::Uuid::from_bytes(*id.as_bytes()))),
-        CastValue::Jsonb(document) => Some(Postgres::<V>::parse_literal(
+        PgValue::Boolean(truth) => Some(Value::Bool(*truth)),
+        PgValue::Integer(integer) => Some(Value::Int(*integer)),
+        PgValue::Numeric(numeric) => Some(Value::Decimal(numeric.clone())),
+        PgValue::Float8(float) => Some(Value::Float(float.value())),
+        PgValue::Text(text) => Some(Value::String(text.clone())),
+        PgValue::Date(date) => chrono_bridge::date_from_pg(*date).map(Value::Date),
+        PgValue::Timestamp(at) => chrono_bridge::timestamp_from_pg(*at).map(Value::Timestamp),
+        PgValue::Time(time) => chrono_bridge::time_from_pg(*time).map(Value::Time),
+        PgValue::Interval(span) => Some(Value::Interval((*span).into())),
+        PgValue::Uuid(id) => Some(Value::Uuid(uuid::Uuid::from_bytes(*id.as_bytes()))),
+        PgValue::Jsonb(document) => Some(Postgres::<V>::parse_literal(
             &SqlValue::SingleQuotedString(document.to_string()),
             ScalarFamily::Jsonb.into(),
         )?),
         _ => None,
     };
-    carried.map(|value| (family.into(), value)).ok_or_else(|| {
+    carried.ok_or_else(|| {
         CompileError::UnsupportedSql(format!(
             "the constant {constant} has no value the VM carries"
         ))
     })
+}
+
+/// [`crate::literals::SqlLiteralParse::typed_constant`] for PostgreSQL.
+pub(super) fn postgres<V: PgVersion + 'static, DB: DatabaseLike>(
+    constant: &Expr,
+    database: &DB,
+) -> Result<super::TypedConstant<Postgres<V>>, CompileError> {
+    let folded = fold(constant, database)?;
+    let family = compared_family(constant, folded.data_type)?;
+    Ok((family.into(), carried::<V>(constant, folded.value())?))
+}
+
+/// [`crate::literals::SqlLiteralParse::constant_elements`] for PostgreSQL.
+pub(super) fn postgres_elements<V: PgVersion + 'static, DB: DatabaseLike>(
+    constant: &Expr,
+    database: &DB,
+) -> Result<super::ConstantElements<Postgres<V>>, CompileError> {
+    let folded = fold(constant, database)?;
+    if folded.element.is_none() {
+        return Err(CompileError::UnsupportedSql(format!(
+            "the constant {constant} is no array"
+        )));
+    }
+    let family = compared_family(constant, folded.element)?;
+    let Some(value) = folded.value() else {
+        return Ok((family.into(), None));
+    };
+    let PgValue::Array(array) = value else {
+        return Err(CompileError::UnsupportedSql(format!(
+            "the constant {constant} is no array"
+        )));
+    };
+    let elements = array
+        .elements()
+        .iter()
+        .map(|element| carried::<V>(constant, element.as_ref()))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((family.into(), Some(elements)))
 }
 
 #[cfg(test)]

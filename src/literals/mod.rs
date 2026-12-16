@@ -19,7 +19,9 @@ pub mod typed_constant;
 use crate::backend::{Backend, CustomScalars, Value, ValueKind, ValueKindOf};
 use crate::CompileError;
 use alloc::format;
+use alloc::vec::Vec;
 use parse_helpers::err_shape;
+use sql_traits::prelude::DatabaseLike;
 use sqlparser::ast::Value as SqlValue;
 
 pub use column_ref::resolve_column_ref;
@@ -29,6 +31,10 @@ pub use parse_helpers::hex_upper;
 /// A typed constant's kind beside its value, as
 /// [`SqlLiteralParse::typed_constant`] folds it.
 pub type TypedConstant<B> = (ValueKindOf<B>, Value<B>);
+
+/// The kind of an array constant's elements beside its elements, `None` for
+/// a `NULL` array, as [`SqlLiteralParse::constant_elements`] folds it.
+pub type ConstantElements<B> = (ValueKindOf<B>, Option<Vec<Value<B>>>);
 
 /// Backend-aware parsing of sqlparser AST literals into typed [`Value`]s.
 ///
@@ -49,6 +55,10 @@ pub type TypedConstant<B> = (ValueKindOf<B>, Value<B>);
 ///   [`crate::backend::ScalarFamily::Uuid`]) the result is [`CompileError::TypeError`]
 ///   with a message naming the underlying parse failure.
 pub trait SqlLiteralParse: Backend + Sized {
+    /// Whether this engine's typed constants are folded at compile time, as
+    /// [`typed_constant::is_typed_constant`] recognises them.
+    const FOLDS_CONSTANTS: bool = false;
+
     /// Coerce a sqlparser AST literal into a [`Value`] typed to `Self`,
     /// targeting scalar kind `target`.
     ///
@@ -87,19 +97,46 @@ pub trait SqlLiteralParse: Backend + Sized {
 
     /// The kind and value of `constant`, a typed constant as
     /// [`typed_constant::is_typed_constant`] recognises it, folded as this
-    /// engine folds it.
+    /// engine folds it over the catalog of `database`.
     ///
     /// # Errors
     ///
     /// [`CompileError::ConstantRaises`] with the SQLSTATE the engine raises
     /// folding it, and [`CompileError::UnsupportedSql`] for a constant this
     /// backend does not fold, which by default is every one.
-    fn typed_constant(
+    fn typed_constant<DB: DatabaseLike>(
         constant: &sqlparser::ast::Expr,
+        database: &DB,
     ) -> Result<TypedConstant<Self>, CompileError> {
+        let _ = database;
         Err(CompileError::UnsupportedSql(format!(
             "the typed constant {constant} is folded on PostgreSQL only"
         )))
+    }
+
+    /// The kind of the elements of `constant`, a typed constant of an array
+    /// type, beside its elements in the order the engine compares them,
+    /// `None` for a `NULL` array.
+    ///
+    /// # Errors
+    ///
+    /// As [`SqlLiteralParse::typed_constant`].
+    fn constant_elements<DB: DatabaseLike>(
+        constant: &sqlparser::ast::Expr,
+        database: &DB,
+    ) -> Result<ConstantElements<Self>, CompileError> {
+        let _ = database;
+        Err(CompileError::UnsupportedSql(format!(
+            "the typed constant {constant} is folded on PostgreSQL only"
+        )))
+    }
+
+    /// Whether `constant`, an expression reading no column, folds to one
+    /// value, to `NULL` or to an error, which makes it a constant rather
+    /// than a reading of the session.
+    fn folds_constant<DB: DatabaseLike>(constant: &sqlparser::ast::Expr, database: &DB) -> bool {
+        let _ = (constant, database);
+        false
     }
 }
 
