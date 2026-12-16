@@ -654,6 +654,27 @@ fn a_cell_the_row_lacks_leaves_the_answer_open_until_the_rest_decides() {
     );
 }
 
+/// Caller terms take their slots in the order of their normalized text, so
+/// both spellings of one filter compare the same column in each slot.
+#[test]
+fn caller_terms_take_their_slots_whichever_order_they_are_written() {
+    let database = database();
+    let slots = |condition: &str| {
+        compiled(condition, &database)
+            .expect("two caller terms compile")
+            .terms
+            .into_iter()
+            .map(|term| (term.slot, term.columns))
+            .collect::<Vec<_>>()
+    };
+    let written = slots("i = current_setting('app.a')::integer AND s = current_setting('app.b')");
+    assert_eq!(written.len(), 2);
+    assert_eq!(
+        written,
+        slots("s = current_setting('app.b') AND i = current_setting('app.a')::integer")
+    );
+}
+
 /// Each recorded answer is what PostgreSQL answers, asked of the server at
 /// `SQL_PREDICATE_VM_POSTGRES_URL`.
 #[test]
