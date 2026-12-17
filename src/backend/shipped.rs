@@ -13,7 +13,7 @@ use super::{
 use crate::vm::refusal::{ArithmeticOp, EvaluationRefusal};
 use alloc::string::ToString;
 use sql_values::postgres::{
-    PgDate, PgJsonb, PgNumeric, PgTime, PgTimestamp, PgTimestampTz, PgUuid,
+    PgDate, PgFloat8, PgJsonb, PgNumeric, PgTime, PgTimestamp, PgTimestampTz, PgUuid,
 };
 
 /// How PostgreSQL reads trailing spaces for one text comparison.
@@ -427,7 +427,9 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
         let double = |value: &Value<Self>| match value {
             Value::Int(int) => Ok(Some(widen_i64_to_f64(*int))),
             Value::Float(float) => Ok(Some(*float)),
-            Value::Decimal(decimal) => numeric_as_double(decimal).map(Some),
+            Value::Decimal(decimal) => PgFloat8::from_numeric(decimal)
+                .map(|double| Some(double.value()))
+                .map_err(|_| EvaluationRefusal::DecimalOutsideFloatRange),
             _ => Ok(None),
         };
         Ok(match (left, right) {
@@ -534,21 +536,6 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
     type Json = serde_json::Value;
     type Jsonb = PgJsonb;
     type JsonbVersion = V;
-}
-
-/// `numeric_float8`, which reads the `numeric`'s text as a double.
-///
-/// # Errors
-///
-/// [`crate::vm::refusal::EvaluationRefusal::DecimalOutsideFloatRange`] for a
-/// finite value no double holds, which PostgreSQL raises on.
-fn numeric_as_double(decimal: &PgNumeric) -> Result<f64, crate::vm::refusal::EvaluationRefusal> {
-    decimal
-        .to_string()
-        .parse::<f64>()
-        .ok()
-        .filter(|double| double.is_finite() || decimal.is_infinite() || decimal.is_nan())
-        .ok_or(crate::vm::refusal::EvaluationRefusal::DecimalOutsideFloatRange)
 }
 
 /// How a MySQL server compares a table or database name, which is its
