@@ -368,9 +368,11 @@ mod tests {
 
     #[test]
     fn a_nested_interval_deeper_than_the_parser_ceiling_is_not_temporal() {
-        let database =
-            ParserDB::parse::<sqlparser::dialect::PostgreSqlDialect>("CREATE TABLE t (id INT)")
-                .expect("the catalog parses");
+        let database = ParserDB::parse(
+            &sqlparser::dialect::PostgreSqlDialect {},
+            "CREATE TABLE t (id INT)",
+        )
+        .expect("the catalog parses");
         let table =
             catalog::table_id::<Postgres, _>(&database, "t").expect("the catalog names the table");
 

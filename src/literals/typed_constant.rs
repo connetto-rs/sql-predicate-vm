@@ -18,7 +18,7 @@ use sqlparser::ast::{
     CastKind, Expr, FunctionArg, FunctionArgExpr, TypedString, Value as SqlValue,
 };
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser_expr_eval::{evaluate, Evaluation, Guarantees, PostgreSqlOptions, Type};
+use sqlparser_expr_eval::{evaluate, Evaluation, Guarantees, Type};
 
 /// Whether `expr` reads no column and holds a cast, a typed literal, a call
 /// or an array constructor.
@@ -109,7 +109,6 @@ fn fold<DB: DatabaseLike>(constant: &Expr, database: &DB) -> Result<Folded, Comp
     let evaluation = evaluate(
         constant,
         &PostgreSqlDialect {},
-        &PostgreSqlOptions::default(),
         &mut view,
         &Guarantees::new(),
     )
@@ -268,7 +267,7 @@ mod tests {
 
     /// Compile `condition` over `t` of `ddl` for PostgreSQL.
     fn compile_over(ddl: &str, condition: &str) -> Result<crate::Compiled<Postgres>, CompileError> {
-        let database = ParserDB::parse::<PostgreSqlDialect>(ddl).expect("the DDL parses");
+        let database = ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("the DDL parses");
         let table =
             crate::catalog::table_id::<Postgres, _>(&database, "t").expect("t is cataloged");
         let condition = sqlparser::parser::Parser::new(&PostgreSqlDialect {})
@@ -618,9 +617,11 @@ mod tests {
 
     #[test]
     fn a_backend_that_does_not_fold_typed_constants_refuses_them() {
-        let database =
-            ParserDB::parse::<SQLiteDialect>("CREATE TABLE t (id INT PRIMARY KEY, owner TEXT)")
-                .expect("the DDL parses");
+        let database = ParserDB::parse(
+            &SQLiteDialect {},
+            "CREATE TABLE t (id INT PRIMARY KEY, owner TEXT)",
+        )
+        .expect("the DDL parses");
         let table = crate::catalog::table_id::<SQLite, _>(&database, "t").expect("t is cataloged");
         let condition = sqlparser::parser::Parser::new(&SQLiteDialect {})
             .try_with_sql("owner = CAST('alice' AS TEXT)")

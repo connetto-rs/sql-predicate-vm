@@ -165,7 +165,7 @@ fn vm_row(cells: &Cells) -> [Value<SQLite>; 4] {
 /// The VM's answer and SQLite's for `condition` over `cells`, or `None` when
 /// the VM does not compile the condition.
 fn answers(condition: &str, cells: &Cells) -> Option<(Answer, Answer)> {
-    let database = ParserDB::parse::<SQLiteDialect>(TABLE).expect("the table parses");
+    let database = ParserDB::parse(&SQLiteDialect {}, TABLE).expect("the table parses");
     let table = catalog::table_id::<SQLite, _>(&database, "t").expect("table t");
     let expression = Parser::new(&SQLiteDialect {})
         .try_with_sql(condition)
