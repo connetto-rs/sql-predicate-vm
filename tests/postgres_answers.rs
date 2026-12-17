@@ -452,6 +452,39 @@ const CASES: &[Case] = &[
     case("NOT (CAST('admin' AS text) = 'user')", &[], True),
     case("(CAST('a' AS text) = 'a') IS NOT NULL", &[], True),
     case("CAST(NULL AS integer) IS NULL", &[], True),
+    case(
+        "u = 'a0ee-bc99-9c0b4ef8-bb6d-6bb9-bd38-0a11'",
+        &[("u", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")],
+        True,
+    ),
+    case("ts = 'infinity'", &[("ts", "infinity")], True),
+    case("dt > DATE '2026-01-01'", &[("dt", "infinity")], True),
+    case(
+        "dt = ANY(ARRAY[DATE '5874897-12-31'])",
+        &[("dt", "5874897-12-31")],
+        True,
+    ),
+    case(
+        "tz < '2026-01-01 00:00:00+00'",
+        &[("tz", "-infinity")],
+        True,
+    ),
+    case("ts + INTERVAL '1 day' > ts", &[("ts", "infinity")], False),
+    case(
+        "tz - tz = INTERVAL '0'",
+        &[("tz", "2026-01-01 12:00:00+00")],
+        True,
+    ),
+    case(
+        "tm - INTERVAL '1 hour' = '23:30:00'",
+        &[("tm", "00:30:00")],
+        True,
+    ),
+    case(
+        "dt + INTERVAL '1 day' IS NOT NULL",
+        &[("dt", "5874897-01-01")],
+        Raises("22008"),
+    ),
 ];
 
 /// Typed constants whose cast PostgreSQL raises on, each with the SQLSTATE it
@@ -717,7 +750,6 @@ fn a_literal_read_by_the_session_or_the_clock_is_left_to_postgresql() {
         "ts > 'tomorrow'",
         "tz = '2026-12-15 12:45:00'",
         "dt = '01/02/2026'",
-        "ts = 'infinity'",
     ]
     .into_iter()
     .filter_map(|condition| match compiled(condition, &database) {
@@ -753,6 +785,31 @@ fn a_condition_the_vm_leaves_to_postgresql_is_refused_or_answered_alike() {
         "answers other than PostgreSQL's:\n{}",
         wrong.join("\n")
     );
+}
+
+/// Measured on PostgreSQL 18: `GROUP BY j` over `1.0`, `1.00`, `2`, `[1.0]`
+/// and `[1]` gives three groups.
+#[test]
+fn a_jsonb_group_key_groups_as_postgresql_groups() {
+    use sql_predicate_vm::backend::Backend;
+    use sql_values::postgres::PgJsonb;
+
+    let database = database();
+    let table = catalog::table_id::<Postgres, _>(&database, "t").expect("table t");
+    let column = catalog::column_id::<Postgres, _>(&database, table, "j").expect("column j");
+    let facts =
+        catalog::column_comparison::<Postgres, _>(&database, table, column).expect("jsonb facts");
+    let encoder = <Postgres as Backend>::group_key_encoder(vec![facts]).expect("jsonb groups");
+    let key = |text: &str| {
+        let document = PgJsonb::parse(text).expect("jsonb");
+        encoder
+            .encode(&[Value::Jsonb(document)])
+            .expect("a group key")
+    };
+    assert_eq!(key("1.0"), key("1.00"));
+    assert_eq!(key("[1.0]"), key("[1]"));
+    assert_ne!(key("1.0"), key("2"));
+    assert_ne!(key("1"), key("[1]"));
 }
 
 #[test]

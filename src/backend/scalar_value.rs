@@ -1726,10 +1726,15 @@ pub(super) fn encode_postgres_component<V: postgres_jsonb_canonical::PgVersion +
                 .is_some_and(|rule| append_text(output, 4, value, rule))
         }
         (Some(ScalarFamily::Jsonb), Value::Jsonb(value)) => {
+            // `jsonb_out` prints `1.0` and `1.00` apart while `jsonb_hash` groups them, so the
+            // key is the canonical binary form of the document the text spells.
+            let Ok(document) = serde_json::from_str::<serde_json::Value>(&value.to_string()) else {
+                return false;
+            };
             output.push(13);
             // Restores `output` itself on refusal, so a rejected value leaves no partial
             // component behind in the group key.
-            postgres_jsonb_canonical::encode_into::<V>(value, output).is_ok()
+            postgres_jsonb_canonical::encode_into::<V>(&document, output).is_ok()
         }
         _ => encode_exact_component(column, value, output),
     }

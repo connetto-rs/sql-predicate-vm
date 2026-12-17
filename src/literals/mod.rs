@@ -351,7 +351,6 @@ mod tests {
 
     #[test]
     fn temporal_literal_maps_representative_values() {
-        use chrono::{DateTime, Utc};
         let ts = SqlValue::SingleQuotedString("2026-01-01 00:00:00".to_string());
         assert!(matches!(
             Postgres::<Pg18>::parse_literal(&ts, ScalarFamily::Timestamp.into()),
@@ -362,10 +361,10 @@ mod tests {
             Ok(Value::Timestamp(_))
         ));
         let tstz = SqlValue::SingleQuotedString("2025-12-31 22:00:00-02".to_string());
-        let expected_utc: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
+        let expected_utc = sql_values::postgres::parse_timestamp_tz("2026-01-01 00:00:00+00");
         assert_eq!(
-            Postgres::<Pg18>::parse_literal(&tstz, ScalarFamily::TimestampTz.into()).unwrap(),
-            Value::TimestampTz(expected_utc)
+            Postgres::<Pg18>::parse_literal(&tstz, ScalarFamily::TimestampTz.into()).ok(),
+            expected_utc.map(Value::TimestampTz)
         );
         let date = SqlValue::SingleQuotedString("2026-01-01".to_string());
         assert!(matches!(
@@ -376,6 +375,49 @@ mod tests {
         assert!(matches!(
             <MySql as SqlLiteralParse>::parse_literal(&time, ScalarFamily::Time.into()),
             Ok(Value::Time(_))
+        ));
+        let midnight = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).expect("a date");
+        assert_eq!(
+            <MySql as SqlLiteralParse>::parse_literal(&date, ScalarFamily::Date.into()).ok(),
+            Some(Value::Date(midnight))
+        );
+        assert_eq!(
+            SQLite::parse_literal(&tstz, ScalarFamily::TimestampTz.into()).ok(),
+            Some(Value::TimestampTz(
+                midnight.and_hms_opt(0, 0, 0).expect("midnight").and_utc()
+            ))
+        );
+    }
+
+    /// Measured on PostgreSQL 18: `iv = 1`, `u = 1`, `dt = 1` and `j = 1`
+    /// each raise `operator does not exist`.
+    #[test]
+    fn an_unquoted_literal_beside_a_postgres_quoted_type_is_a_type_error() {
+        let number = SqlValue::Number("1".to_string(), false);
+        for family in [
+            ScalarFamily::Interval,
+            ScalarFamily::Uuid,
+            ScalarFamily::Date,
+            ScalarFamily::Jsonb,
+        ] {
+            assert!(
+                matches!(
+                    Postgres::<Pg18>::parse_literal(&number, family.into()),
+                    Err(CompileError::TypeError(_))
+                ),
+                "{family:?}"
+            );
+        }
+    }
+
+    /// Measured on PostgreSQL 18: `j = '"\u0000"'` raises 22P05, although the
+    /// text is JSON.
+    #[test]
+    fn a_jsonb_literal_postgresql_refuses_is_a_type_error() {
+        let zero = SqlValue::SingleQuotedString("\"\\u0000\"".to_string());
+        assert!(matches!(
+            Postgres::<Pg18>::parse_literal(&zero, ScalarFamily::Jsonb.into()),
+            Err(CompileError::TypeError(_))
         ));
     }
 
@@ -417,9 +459,7 @@ mod tests {
         assert_eq!(
             Postgres::<Pg18>::parse_literal(&with_offset, ScalarFamily::Timestamp.into()),
             Ok(Value::Timestamp(
-                chrono::NaiveDate::from_ymd_opt(2026, 1, 1)
-                    .and_then(|date| date.and_hms_opt(0, 0, 0))
-                    .expect("a timestamp")
+                sql_values::postgres::parse_timestamp("2026-01-01 00:00:00").expect("a timestamp")
             ))
         );
     }

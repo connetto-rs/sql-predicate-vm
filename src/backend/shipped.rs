@@ -12,7 +12,9 @@ use super::{
 };
 use crate::vm::refusal::{ArithmeticOp, EvaluationRefusal};
 use alloc::string::ToString;
-use sql_values::postgres::PgNumeric;
+use sql_values::postgres::{
+    PgDate, PgJsonb, PgNumeric, PgTime, PgTimestamp, PgTimestampTz, PgUuid,
+};
 
 /// How PostgreSQL reads trailing spaces for one text comparison.
 ///
@@ -521,14 +523,14 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
     type Float = f64;
     type String = alloc::string::String;
     type Bytes = alloc::vec::Vec<u8>;
-    type Uuid = uuid::Uuid;
-    type Timestamp = chrono::NaiveDateTime;
-    type TimestampTz = chrono::DateTime<chrono::Utc>;
-    type Date = chrono::NaiveDate;
-    type Time = chrono::NaiveTime;
+    type Uuid = PgUuid;
+    type Timestamp = PgTimestamp;
+    type TimestampTz = PgTimestampTz;
+    type Date = PgDate;
+    type Time = PgTime;
     type Decimal = PgNumeric;
     type Json = serde_json::Value;
-    type Jsonb = serde_json::Value;
+    type Jsonb = PgJsonb;
     type JsonbVersion = V;
 }
 

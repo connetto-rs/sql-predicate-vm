@@ -76,7 +76,7 @@ impl ScalarText for i64 {
     }
 }
 
-impl ScalarText for uuid::Uuid {
+impl ScalarText for sql_values::postgres::PgUuid {
     fn scalar_text(&self) -> Cow<'_, str> {
         Cow::Owned(self.to_string())
     }
@@ -101,6 +101,30 @@ impl ScalarText for chrono::NaiveDate {
 }
 
 impl ScalarText for chrono::NaiveTime {
+    fn scalar_text(&self) -> Cow<'_, str> {
+        Cow::Owned(self.to_string())
+    }
+}
+
+impl ScalarText for sql_values::postgres::PgTimestamp {
+    fn scalar_text(&self) -> Cow<'_, str> {
+        Cow::Owned(self.to_string())
+    }
+}
+
+impl ScalarText for sql_values::postgres::PgTimestampTz {
+    fn scalar_text(&self) -> Cow<'_, str> {
+        Cow::Owned(self.to_string())
+    }
+}
+
+impl ScalarText for sql_values::postgres::PgDate {
+    fn scalar_text(&self) -> Cow<'_, str> {
+        Cow::Owned(self.to_string())
+    }
+}
+
+impl ScalarText for sql_values::postgres::PgTime {
     fn scalar_text(&self) -> Cow<'_, str> {
         Cow::Owned(self.to_string())
     }
@@ -388,12 +412,13 @@ pub enum CheckTexts {
 /// * `Float` similarly rolls up `f32` sources into `f64`.
 /// * `Decimal` uses [`bigdecimal::BigDecimal`] because arbitrary-precision
 ///   `NUMERIC`/`DECIMAL` cannot round-trip through `f64`.
-/// * `Uuid` diverges per backend: Postgres carries a native [`uuid::Uuid`]
-///   from its wire protocol; SQLite carries a `String` because SQLite stores
-///   UUIDs as text.
+/// * `Uuid` diverges per backend: Postgres carries sql-values'
+///   [`PgUuid`](sql_values::postgres::PgUuid), as do its dates and times;
+///   SQLite carries a `String` because SQLite stores UUIDs as text.
 /// * `Bool` diverges per backend: Postgres carries `bool`; SQLite carries
 ///   `i64` because SQLite has no native BOOL.
-/// * Postgres and MySQL JSON use [`serde_json::Value`]. SQLite uses
+/// * Postgres `json` and MySQL JSON use [`serde_json::Value`], and Postgres
+///   `jsonb` uses [`PgJsonb`](sql_values::postgres::PgJsonb). SQLite uses
 ///   [`SqliteJson`] to preserve the storage class and original text.
 pub trait Backend: 'static {
     /// Selects a canonical encoder for resolved group columns.
@@ -964,7 +989,7 @@ pub trait Backend: 'static {
     /// so no ordering bound.
     type Json: ScalarCore + JsonDocument;
     /// SQL `JSONB` (binary-shaped). No ordering bound (see `Json`).
-    type Jsonb: ScalarCore + JsonDocument;
+    type Jsonb: ScalarCore;
     /// PostgreSQL major whose `jsonb` acceptance rules apply.
     ///
     /// The majors differ only in which numbers they accept, never in the canonical bytes,

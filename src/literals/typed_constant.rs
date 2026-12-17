@@ -5,7 +5,7 @@
 //! `string_to_array('1,2', ',')::integer[]`. sqlparser-expr-eval folds them
 //! over the catalog sql-traits reads.
 
-use crate::backend::{chrono_bridge, PgVersion, Postgres, ScalarFamily, Value};
+use crate::backend::{PgVersion, Postgres, ScalarFamily, Value};
 use crate::compile::shape::{plain_call_arguments, MAX_EXPR_DEPTH};
 use crate::CompileError;
 use alloc::format;
@@ -197,11 +197,11 @@ fn carried<V: PgVersion + 'static>(
         PgValue::Numeric(numeric) => Some(Value::Decimal(numeric.clone())),
         PgValue::Float8(float) => Some(Value::Float(float.value())),
         PgValue::Text(text) => Some(Value::String(text.clone())),
-        PgValue::Date(date) => chrono_bridge::date_from_pg(*date).map(Value::Date),
-        PgValue::Timestamp(at) => chrono_bridge::timestamp_from_pg(*at).map(Value::Timestamp),
-        PgValue::Time(time) => chrono_bridge::time_from_pg(*time).map(Value::Time),
+        PgValue::Date(date) => Some(Value::Date(*date)),
+        PgValue::Timestamp(at) => Some(Value::Timestamp(*at)),
+        PgValue::Time(time) => Some(Value::Time(*time)),
         PgValue::Interval(span) => Some(Value::Interval((*span).into())),
-        PgValue::Uuid(id) => Some(Value::Uuid(uuid::Uuid::from_bytes(*id.as_bytes()))),
+        PgValue::Uuid(id) => Some(Value::Uuid(*id)),
         PgValue::Jsonb(document) => Some(Postgres::<V>::parse_literal(
             &SqlValue::SingleQuotedString(document.to_string()),
             ScalarFamily::Jsonb.into(),
@@ -295,10 +295,10 @@ mod tests {
             Value::String(String::from(owner)),
             Value::Int(qty),
             Value::Decimal(ScalarDecimal::parse_decimal(price).expect("a numeric")),
-            Value::Uuid(uuid::Uuid::parse_str(TENANT).expect("a uuid")),
+            Value::Uuid(sql_values::postgres::PgUuid::parse(TENANT).expect("a uuid")),
             Value::Bool(true),
             Value::String(String::from("ab ")),
-            Value::Date(chrono::NaiveDate::from_ymd_opt(2026, 12, 15).expect("a date")),
+            Value::Date(sql_values::postgres::PgDate::from_ymd(2026, 12, 15).expect("a date")),
             Value::String(String::from("happy")),
         ]
     }
@@ -485,9 +485,8 @@ mod tests {
 
     /// A type that is no built-in, a cast sql-values does not model, a
     /// literal that is no quoted text, a type the VM does not compare, a
-    /// value it does not carry, a cast of no constant, a call with a clause
-    /// or a named argument and a name the catalog cannot resolve are each
-    /// left to PostgreSQL.
+    /// cast of no constant, a call with a clause or a named argument and a
+    /// name the catalog cannot resolve are each left to PostgreSQL.
     #[test]
     fn a_constant_the_vm_does_not_carry_is_refused() {
         for condition in [
@@ -495,7 +494,6 @@ mod tests {
             "owner = CAST('(1,2)' AS point)",
             "owner = CAST(X'61' AS text)",
             "owner = CAST('1.5' AS real)",
-            "seen = DATE 'infinity'",
             "qty = CAST(-qty AS integer)",
             "qty = CAST(-'1' AS integer)",
             "owner = lower(DISTINCT 'A')",
@@ -507,7 +505,7 @@ mod tests {
     }
 
     /// `ANY` and `ALL` over a constant that is no array raise `42809` on
-    /// PostgreSQL, and elements the VM does not compare or carry are left to
+    /// PostgreSQL, and elements the VM does not compare are left to
     /// PostgreSQL, which compares them.
     #[test]
     fn a_constant_set_the_vm_does_not_carry_is_refused() {
@@ -515,7 +513,6 @@ mod tests {
             "qty = ANY(CAST(1 AS integer))",
             "qty = ANY(CAST(NULL AS integer))",
             "price = ANY(ARRAY[CAST('1.5' AS real)])",
-            "seen = ANY(ARRAY[DATE '5874897-12-31'])",
             "qty = ANY(ARRAY[CAST('x' AS integer), CAST('99999999999' AS integer)])",
         ] {
             assert!(unsupported(condition), "{condition} compiled");

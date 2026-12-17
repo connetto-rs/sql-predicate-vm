@@ -4,8 +4,7 @@
 use super::parse_helpers::{
     err_shape, parse_date_literal, parse_decimal_literal, parse_f64_literal, parse_hex_bytes,
     parse_i64_literal, parse_interval_literal, parse_json, parse_time_literal,
-    parse_timestamp_literal, parse_timestamp_tz_literal, parse_uuid, parse_uuid_as_string,
-    quoted_string,
+    parse_timestamp_literal, parse_timestamp_tz_literal, parse_uuid_as_string, quoted_string,
 };
 use super::{parse_custom_literal, SqlLiteralParse};
 use crate::backend::pg_text::{cell_value, CellValueError};
@@ -16,26 +15,18 @@ use crate::backend::{
 use crate::{CompileError, NotServed};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use sql_values::postgres::PgJsonb;
 use sqlparser::ast::Value as SqlValue;
 
 /// Parse `sql` as `target` for a backend on the standard carriers, asking `specific` first for
-/// the families whose literal the backend spells its own way.
+/// the families whose literal the backend spells its own way, which include every date and time.
 fn parse_standard_literal<B>(
     sql: &SqlValue,
     target: ValueKindOf<B>,
     specific: impl FnOnce(ScalarFamily) -> Option<Result<Value<B>, CompileError>>,
 ) -> Result<Value<B>, CompileError>
 where
-    B: SqlLiteralParse<
-        Int = i64,
-        Float = f64,
-        String = String,
-        Bytes = Vec<u8>,
-        Timestamp = chrono::NaiveDateTime,
-        TimestampTz = chrono::DateTime<chrono::Utc>,
-        Date = chrono::NaiveDate,
-        Time = chrono::NaiveTime,
-    >,
+    B: SqlLiteralParse<Int = i64, Float = f64, String = String, Bytes = Vec<u8>>,
 {
     if matches!(sql, SqlValue::Null) {
         return Ok(Value::Null);
@@ -63,23 +54,40 @@ where
         (ScalarFamily::Bytes, SqlValue::HexStringLiteral(s)) => {
             Ok(Value::Bytes(parse_hex_bytes(s, sql)?))
         }
-        (ScalarFamily::Timestamp, _) => quoted_string(sql)
-            .ok_or_else(|| err_shape(sql, target))
-            .and_then(|s| parse_timestamp_literal(s, sql).map(Value::Timestamp)),
-        (ScalarFamily::TimestampTz, _) => quoted_string(sql)
-            .ok_or_else(|| err_shape(sql, target))
-            .and_then(|s| parse_timestamp_tz_literal(s, sql).map(Value::TimestampTz)),
-        (ScalarFamily::Date, _) => quoted_string(sql)
-            .ok_or_else(|| err_shape(sql, target))
-            .and_then(|s| parse_date_literal(s, sql).map(Value::Date)),
-        (ScalarFamily::Time, _) => quoted_string(sql)
-            .ok_or_else(|| err_shape(sql, target))
-            .and_then(|s| parse_time_literal(s, sql).map(Value::Time)),
         (ScalarFamily::Decimal, SqlValue::Number(n, _)) => {
             Ok(Value::Decimal(parse_decimal_literal::<B::Decimal>(n, sql)?))
         }
         _ => Err(err_shape(sql, target)),
     }
+}
+
+/// A date or time literal for a backend carrying them as `chrono` values, `None` for any other
+/// family.
+fn chrono_datetime_literal<B>(
+    sql: &SqlValue,
+    target: ValueKindOf<B>,
+    family: ScalarFamily,
+) -> Option<Result<Value<B>, CompileError>>
+where
+    B: SqlLiteralParse<
+        Timestamp = chrono::NaiveDateTime,
+        TimestampTz = chrono::DateTime<chrono::Utc>,
+        Date = chrono::NaiveDate,
+        Time = chrono::NaiveTime,
+    >,
+{
+    let text = || quoted_string(sql).ok_or_else(|| err_shape(sql, target));
+    Some(match family {
+        ScalarFamily::Timestamp => {
+            text().and_then(|s| parse_timestamp_literal(s, sql).map(Value::Timestamp))
+        }
+        ScalarFamily::TimestampTz => {
+            text().and_then(|s| parse_timestamp_tz_literal(s, sql).map(Value::TimestampTz))
+        }
+        ScalarFamily::Date => text().and_then(|s| parse_date_literal(s, sql).map(Value::Date)),
+        ScalarFamily::Time => text().and_then(|s| parse_time_literal(s, sql).map(Value::Time)),
+        _ => return None,
+    })
 }
 
 impl<V: postgres_jsonb_canonical::PgVersion + 'static> SqlLiteralParse for Postgres<V> {
@@ -99,11 +107,6 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> SqlLiteralParse for Postg
     ) -> Result<Value<Self>, CompileError> {
         parse_standard_literal(sql, target, |family| match (family, sql) {
             (ScalarFamily::Bool, SqlValue::Boolean(b)) => Some(Ok(Value::Bool(*b))),
-            (ScalarFamily::Uuid, _) => Some(
-                quoted_string(sql)
-                    .ok_or_else(|| err_shape(sql, target))
-                    .and_then(|s| parse_uuid(s, sql).map(Value::Uuid)),
-            ),
             (ScalarFamily::Interval, _) => Some(
                 quoted_string(sql)
                     .ok_or_else(|| err_shape(sql, target))
@@ -113,26 +116,36 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> SqlLiteralParse for Postg
                 "PostgreSQL json has no equality operator".to_string(),
             ))),
             (
-                ScalarFamily::Int
-                | ScalarFamily::Float
-                | ScalarFamily::Decimal
-                | ScalarFamily::Bytes
+                ScalarFamily::Uuid
                 | ScalarFamily::Date
                 | ScalarFamily::Time
                 | ScalarFamily::Timestamp
                 | ScalarFamily::TimestampTz,
+                _,
+            ) => Some(
+                quoted_string(sql)
+                    .ok_or_else(|| err_shape(sql, target))
+                    .and_then(|text| postgres_quoted_literal::<V>(text, family, beside, sql)),
+            ),
+            (
+                ScalarFamily::Int
+                | ScalarFamily::Float
+                | ScalarFamily::Decimal
+                | ScalarFamily::Bytes,
                 _,
             ) => quoted_string(sql)
                 .map(|text| postgres_quoted_literal::<V>(text, family, beside, sql)),
             (ScalarFamily::Jsonb, _) => Some(
                 quoted_string(sql)
                     .ok_or_else(|| err_shape(sql, target))
-                    .and_then(|s| parse_json(s, sql))
-                    .and_then(|value| {
-                        // The only path a `jsonb` value enters other than a row, so its refusal lives here.
-                        postgres_jsonb_canonical::encode::<V>(&value)
+                    .and_then(|s| {
+                        // The only path a `jsonb` value enters other than a row, so the refusal
+                        // of the targeted major lives here.
+                        postgres_jsonb_canonical::encode::<V>(&parse_json(s, sql)?)
                             .map_err(|error| super::parse_helpers::err_parse(sql, family, error))?;
-                        Ok(Value::Jsonb(value))
+                        PgJsonb::parse(s)
+                            .map(Value::Jsonb)
+                            .map_err(|error| super::parse_helpers::err_parse(sql, family, error))
                     }),
             ),
             _ => None,
@@ -246,7 +259,7 @@ impl<C: crate::backend::MySqlTableNameCase> SqlLiteralParse for MySql<C> {
                         }
                     }),
             ),
-            _ => None,
+            _ => chrono_datetime_literal(sql, target, family),
         })
     }
 }
@@ -277,7 +290,7 @@ impl SqlLiteralParse for SQLite {
                         }
                     }),
             ),
-            _ => None,
+            _ => chrono_datetime_literal(sql, target, family),
         })
     }
 }
