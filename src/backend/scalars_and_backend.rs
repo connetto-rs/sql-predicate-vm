@@ -632,7 +632,9 @@ pub trait Backend: 'static {
     where
         Self: Sized;
 
-    /// The numeric family of an untyped SQL number token.
+    /// The numeric family of an untyped SQL number token, spelled with the
+    /// leading minus of the unary minus chain over it folded in, as
+    /// `-9223372036854775808`.
     #[must_use]
     fn numeric_literal_family(text: &str) -> super::scalar_value::ScalarFamily
     where
