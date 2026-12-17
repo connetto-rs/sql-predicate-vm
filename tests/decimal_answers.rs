@@ -9,27 +9,28 @@ use sql_predicate_vm::literals::SqlLiteralParse;
 use sql_predicate_vm::vm::refusal::{ArithmeticOp, EvaluationRefusal};
 use sql_predicate_vm::{catalog, compile, Tri, Vm, VmError};
 use sql_traits::structs::ParserDB;
+use sql_traits::traits::ParserDialect;
 use sql_values::postgres::PgTimestamp;
-use sqlparser::dialect::Dialect;
+use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
 
 /// The VM's answer for `condition` over one row of table `t`, every cell
 /// `cells` does not name being `NULL`.
 fn answer<B: Backend + SqlLiteralParse>(
+    dialect: &'static B::Dialect,
     columns: &[(&str, &str)],
     condition: &str,
     cells: &[(&str, Value<B>)],
 ) -> Result<Tri, EvaluationRefusal>
 where
-    B::Dialect: Dialect + Default,
+    B::Dialect: ParserDialect<ParserDB>,
 {
-    let dialect = &B::Dialect::default();
     let declared = columns
         .iter()
         .map(|(name, declared)| format!("{name} {declared}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let database = ParserDB::parse::<B::Dialect>(&format!("CREATE TABLE t ({declared});"))
+    let database = ParserDB::parse(dialect, &format!("CREATE TABLE t ({declared});"))
         .expect("the table parses");
     let table = catalog::table_id::<B, _>(&database, "t").expect("table t");
     let expression = Parser::new(dialect)
@@ -61,7 +62,7 @@ const POSTGRES_COLUMNS: [(&str, &str); 6] = [
 ];
 
 fn postgres(condition: &str, cells: &[(&str, Value<Postgres>)]) -> Result<Tri, EvaluationRefusal> {
-    answer::<Postgres>(&POSTGRES_COLUMNS, condition, cells)
+    answer::<Postgres>(&PostgreSqlDialect {}, &POSTGRES_COLUMNS, condition, cells)
 }
 
 fn numeric(text: &str) -> Value<Postgres> {
@@ -183,7 +184,7 @@ const MYSQL_COLUMNS: [(&str, &str); 4] = [
 
 /// At the default `div_precision_increment` of 4.
 fn mysql(condition: &str, cells: &[(&str, Value<MySql>)]) -> Result<Tri, EvaluationRefusal> {
-    answer::<MySql>(&MYSQL_COLUMNS, condition, cells)
+    answer::<MySql>(&MySqlDialect {}, &MYSQL_COLUMNS, condition, cells)
 }
 
 fn decimal(text: &str) -> Value<MySql> {

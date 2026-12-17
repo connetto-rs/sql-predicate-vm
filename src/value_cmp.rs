@@ -345,7 +345,7 @@ mod comparison_descriptor_tests {
     use sqlparser::dialect::PostgreSqlDialect;
 
     fn comparison(ddl: &str, column: &str) -> ColumnComparisonOf<Postgres> {
-        let db = ParserDB::parse::<PostgreSqlDialect>(ddl).expect("the DDL parses");
+        let db = ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("the DDL parses");
         let table = crate::catalog::table_id::<crate::backend::Postgres, _>(&db, "t")
             .expect("t is cataloged");
         let column_id =
@@ -503,7 +503,7 @@ mod comparison_descriptor_tests {
 
     /// Compile `condition` over `t` of `ddl` and return the program.
     fn compiled(ddl: &str, condition: &str) -> crate::BytecodeProgram<Postgres> {
-        let db = ParserDB::parse::<PostgreSqlDialect>(ddl).expect("the DDL parses");
+        let db = ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("the DDL parses");
         let table = crate::catalog::table_id::<Postgres, _>(&db, "t").expect("t is cataloged");
         let expr = sqlparser::parser::Parser::new(&PostgreSqlDialect {})
             .try_with_sql(condition)

@@ -609,8 +609,11 @@ fn database() -> ParserDB {
         .map(|(name, declared)| format!("{name} {declared}"))
         .collect::<Vec<_>>()
         .join(", ");
-    ParserDB::parse::<PostgreSqlDialect>(&format!("CREATE TABLE t ({columns});"))
-        .expect("the table parses")
+    ParserDB::parse(
+        &PostgreSqlDialect {},
+        &format!("CREATE TABLE t ({columns});"),
+    )
+    .expect("the table parses")
 }
 
 fn compiled(

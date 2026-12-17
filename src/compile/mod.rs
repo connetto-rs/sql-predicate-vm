@@ -17,9 +17,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use sql_traits::prelude::DatabaseLike;
 use sqlparser::ast::Expr;
-use sqlparser::dialect::Dialect;
 use sqlparser_canonicalize::{CanonicalizeError, Canonicalizer};
-use sqlparser_expr_eval::EvalDialect;
 
 /// Why a condition does not compile.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -229,10 +227,7 @@ pub fn always_true<B: Backend + SqlLiteralParse>() -> Result<BytecodeProgram<B>,
 }
 
 /// `expr`'s canonical text under `canonicalizer`.
-fn normalize<D: Dialect + EvalDialect>(
-    expr: &Expr,
-    canonicalizer: &Canonicalizer<'_, D>,
-) -> Result<String, CompileError> {
+fn normalize(expr: &Expr, canonicalizer: &Canonicalizer<'_>) -> Result<String, CompileError> {
     Ok(canonicalizer.normalize_where_clause(Some(expr))?)
 }
 

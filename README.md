@@ -12,7 +12,8 @@ use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
-let database = ParserDB::parse::<PostgreSqlDialect>(
+let database = ParserDB::parse(
+    &PostgreSqlDialect {},
     "CREATE TABLE notes (id INT PRIMARY KEY, owner TEXT, words INT);",
 )
 .unwrap();

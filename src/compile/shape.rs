@@ -916,7 +916,7 @@ mod membership_naming_tests {
     /// quoted spelling, and the dot belongs to the name.
     #[test]
     fn a_membership_table_named_with_a_dot_resolves() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
         let subquery = exists_subquery(
             r#"SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM "my.shares" s
@@ -932,7 +932,7 @@ mod membership_naming_tests {
     /// A qualified, quoted membership table is named by both its parts.
     #[test]
     fn a_qualified_quoted_membership_table_resolves() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
         let subquery = exists_subquery(
             r#"SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM app."Shares" s
@@ -949,7 +949,7 @@ mod membership_naming_tests {
     /// verbatim as the seed's WHERE, and a call nesting a column is not.
     #[test]
     fn a_set_valued_caller_conjunct_is_the_caller_conjunct() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
         let subquery = exists_subquery(
             r#"SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM "my.shares" s
@@ -989,7 +989,7 @@ mod membership_naming_tests {
     /// asked for another one's.
     #[test]
     fn a_three_part_membership_name_is_refused() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
         let subquery = exists_subquery(
             r#"SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM other.app."Shares" s
@@ -1013,7 +1013,7 @@ mod membership_naming_tests {
     /// rather than by an alias, still classifies the pair's two sides.
     #[test]
     fn a_written_membership_qualifier_names_the_membership_side() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
         let subquery = exists_subquery(
             r#"SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM app."Shares"
@@ -1035,7 +1035,7 @@ mod membership_naming_tests {
     /// the change that started comparing written names.
     #[test]
     fn an_alias_hides_the_membership_relation_name() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let shares = catalog::table_id::<crate::backend::Postgres, _>(&db, r#""Shares""#).unwrap();
         let subquery = exists_subquery(
             r#"SELECT * FROM "Shares" WHERE EXISTS (SELECT 1 FROM app."Shares" s
@@ -1056,7 +1056,7 @@ mod membership_naming_tests {
     /// the quoting the filter wrote to name either of them.
     #[test]
     fn a_quoted_column_names_the_column_stored_quoted() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
         let quoted_owner =
             catalog::column_id::<crate::backend::Postgres, _>(&db, docs, r#""Owner""#).unwrap();
@@ -1085,7 +1085,7 @@ mod membership_naming_tests {
     /// quoted spelling, the same way its table is.
     #[test]
     fn a_membership_column_named_with_a_dot_resolves() {
-        let db = ParserDB::parse::<PostgreSqlDialect>(DDL).unwrap();
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
         let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
         let shares =
             catalog::table_id::<crate::backend::Postgres, _>(&db, r#"app."Shares""#).unwrap();
