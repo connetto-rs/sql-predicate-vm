@@ -156,6 +156,10 @@ const CASES: &[Case] = &[
     case("n < d", &[("n", "0.1"), ("d", "0.1")], False),
     case("-n = 0", &[("n", "0")], True),
     case("n - n = 0", &[("n", "Infinity")], False),
+    case("n = d", &[("n", "1e-1000"), ("d", "0")], Raises("22003")),
+    case("d < n", &[("n", "-1e-1000"), ("d", "0")], Raises("22003")),
+    case("n = d", &[("n", "1e400"), ("d", "0")], Raises("22003")),
+    case("d < n", &[("n", "-1e400"), ("d", "0")], Raises("22003")),
     // Floating point.
     case("d + 0.2 = 0.30000000000000004", &[("d", "0.1")], True),
     case("d > 1e308", &[("d", "NaN")], True),
