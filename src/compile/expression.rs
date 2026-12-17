@@ -9,6 +9,7 @@ use crate::literals::typed_constant::is_typed_constant;
 use crate::literals::{coalesce_arguments, resolve_column_ref, value_column, SqlLiteralParse};
 use crate::{BytecodeProgram, Instruction, Tri};
 use crate::{CompileError, TableId};
+use alloc::borrow::Cow;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use sql_traits::prelude::DatabaseLike;
@@ -167,9 +168,11 @@ fn literal_kind<B: Backend>(
     if depth >= shape::MAX_EXPR_DEPTH {
         return Ok(None);
     }
+    if let Some(text) = signed_number_text(expr) {
+        return Ok(Some(B::numeric_literal_family(&text).into()));
+    }
     Ok(match expr {
         Expr::Value(ValueWithSpan { value, .. }) => match value {
-            SqlValue::Number(digits, _) => Some(B::numeric_literal_family(digits).into()),
             SqlValue::SingleQuotedString(_) => Some(ScalarFamily::String.into()),
             SqlValue::Boolean(_) => Some(ScalarFamily::Bool.into()),
             _ => None,
@@ -532,16 +535,12 @@ fn result_width<B: Backend, DB: DatabaseLike>(
     if depth >= shape::MAX_EXPR_DEPTH {
         return None;
     }
+    // PostgreSQL reads a negated literal as one constant, measured on 18:
+    // `integer + -2147483648` is computed in 32 bits.
+    if let Some(text) = signed_number_text(expr) {
+        return integer_literal_width::<B>(&text);
+    }
     match expr {
-        Expr::Value(_) => integer_literal_width::<B>(number_digits(expr)?, false),
-        // PostgreSQL reads a negated literal as one constant, measured on
-        // 18: `integer + -2147483648` is computed in 32 bits.
-        Expr::UnaryOp {
-            op: UnaryOperator::Minus,
-            expr: inner,
-        } if number_digits(inner).is_some() => {
-            integer_literal_width::<B>(number_digits(inner)?, true)
-        }
         Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => {
             result_width::<B, DB>(inner, table_id, database, depth + 1)
         }
@@ -562,28 +561,27 @@ fn result_width<B: Backend, DB: DatabaseLike>(
     }
 }
 
-/// The digits of a numeric literal, or `None` for anything else.
-fn number_digits(expr: &Expr) -> Option<&str> {
-    match expr {
-        Expr::Value(ValueWithSpan {
-            value: SqlValue::Number(digits, _),
-            ..
-        }) => Some(digits),
-        _ => None,
-    }
+/// The number literal under a chain of minuses and parentheses, spelled with
+/// the leading minus the chain folds into it, or `None` for anything else.
+fn signed_number_text(expr: &Expr) -> Option<Cow<'_, str>> {
+    let (digits, negated) = sqlparser_expr_eval::syntax::signed_number(expr, false)?;
+    Some(if negated {
+        Cow::Owned(format!("-{digits}"))
+    } else {
+        Cow::Borrowed(digits)
+    })
 }
 
-/// The width an integer literal is typed at, `negated` when a unary minus
-/// precedes it, or `None` when this backend reads it as no integer.
+/// The width the integer literal spelled `text`, sign included, is typed at,
+/// or `None` when this backend reads it as no integer.
 ///
 /// Measured on PostgreSQL 18: a literal in `integer`'s range is an
 /// `integer`, and a wider one a `bigint`.
-fn integer_literal_width<B: Backend>(digits: &str, negated: bool) -> ResultWidth {
-    if B::numeric_literal_family(digits) != ScalarFamily::Int {
+fn integer_literal_width<B: Backend>(text: &str) -> ResultWidth {
+    if B::numeric_literal_family(text) != ScalarFamily::Int {
         return None;
     }
-    let value = sql_values::parse_i64(digits)?;
-    let value = if negated { value.checked_neg()? } else { value };
+    let value = sql_values::parse_i64(text)?;
     Some(NumericWidth::Int(if IntWidth::ThirtyTwo.holds(value) {
         IntWidth::ThirtyTwo
     } else {
@@ -1237,6 +1235,14 @@ where
 
         // Unary Operations
         Expr::UnaryOp { op, expr: inner } => {
+            // A minus chain over a number literal is one constant carrying its
+            // sign, so `-9223372036854775808` is a `bigint` on PostgreSQL.
+            if let Some(text) = signed_number_text(expr) {
+                let literal = SqlValue::Number(text.into_owned(), false);
+                let value = B::parse_literal_beside(&literal, target.kind, target.beside)?;
+                out.push(Instruction::PushLiteral(value));
+                return Ok(());
+            }
             // A term under `NOT` is subtraction however it is spelled, so it is
             // refused here in the same words the inline `NOT IN` gets. Checked
             // before recursing, since the arm below would otherwise report the

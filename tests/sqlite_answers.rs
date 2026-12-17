@@ -215,6 +215,25 @@ fn a_float_result_at_the_edge_of_the_range_is_answered_as_sqlite_answers() {
     }
 }
 
+#[test]
+fn a_negated_literal_is_answered_as_sqlite_reads_it() {
+    let empty = Cells {
+        i: None,
+        r: None,
+        s: None,
+        bl: None,
+    };
+    for condition in [
+        "-9223372036854775808 + 1 = -9223372036854775807",
+        "-(9223372036854775808) + 1 = -9223372036854775807",
+        "-9223372036854775808 / -1 > 0",
+    ] {
+        let (answer, expected) =
+            answers(condition, &empty).unwrap_or_else(|| panic!("{condition} is not compiled"));
+        assert_eq!(answer, expected, "{condition}");
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 4096,

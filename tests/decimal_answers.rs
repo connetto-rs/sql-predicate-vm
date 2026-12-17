@@ -216,6 +216,23 @@ fn mysql_integer_quotient_is_a_decimal() {
     assert_eq!(mysql("i / j IS NULL", &zero), Ok(Tri::True));
 }
 
+/// Measured on MySQL 26.10, `-9223372036854775808` is a `BIGINT` whose
+/// subtraction overflows, while `/` answers a decimal.
+#[test]
+fn mysql_negated_literal_is_one_bigint() {
+    assert_eq!(
+        mysql("-9223372036854775808 - 1 < 0", &[]),
+        Err(EvaluationRefusal::IntegerOverflow {
+            operation: ArithmeticOp::Subtract
+        })
+    );
+    assert_eq!(
+        mysql("-9223372036854775808 / -1 = 9223372036854775808", &[]),
+        Ok(Tri::True)
+    );
+    assert_eq!(mysql("-9223372036854775809 - 1 < 0", &[]), Ok(Tri::True));
+}
+
 /// Neither engine keys a float group, so a decimal key read back into a
 /// float column is that float.
 #[test]

@@ -408,6 +408,8 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> Backend for Postgres<V> {
         super::scalar_value::standard_numeric_widening(left, right)
     }
 
+    /// Measured on 18: `-9223372036854775808` is a `bigint`, while
+    /// `9223372036854775808` and `- -9223372036854775808` are `numeric`.
     fn numeric_literal_family(text: &str) -> ScalarFamily {
         if sql_values::parse_i64(text).is_some() {
             ScalarFamily::Int
@@ -830,6 +832,8 @@ impl<C: MySqlTableNameCase> Backend for MySql<C> {
         super::scalar_value::standard_numeric_widening(left, right)
     }
 
+    /// Measured on MySQL 26.10: `-9223372036854775808` is a `BIGINT`, while
+    /// `- -9223372036854775808` is a `DECIMAL`.
     fn numeric_literal_family(text: &str) -> ScalarFamily {
         if text.contains(['e', 'E']) {
             ScalarFamily::Float
@@ -1140,6 +1144,8 @@ impl Backend for SQLite {
         }
     }
 
+    /// Measured on 3.51.1: `-9223372036854775808` is an `integer`, while
+    /// `9223372036854775808` and `- -9223372036854775808` are `real`.
     fn numeric_literal_family(text: &str) -> ScalarFamily {
         if sql_values::parse_i64(text).is_some() {
             ScalarFamily::Int
