@@ -355,12 +355,62 @@ mod tests {
             ("\\x00abff", DeclaredType::Bytes),
             ("1e+20", DeclaredType::Float(FloatWidth::Double)),
             ("f", DeclaredType::Bool),
+            ("2026-12-15 13:45:00.5+01", DeclaredType::TimestampTz),
+            ("-infinity", DeclaredType::TimestampTz),
+            ("{\"a\": [1, 2.50]}", DeclaredType::Jsonb),
         ] {
             let value = read(written, declared).expect("PostgreSQL reads it");
             let spelled = cell_text(&value)
                 .and_then(CellText::into_text)
                 .expect("a text");
             assert_eq!(read(&spelled, declared).ok(), Some(value), "{written}");
+        }
+    }
+
+    #[test]
+    fn a_json_document_spells_as_its_json_text() {
+        assert_eq!(
+            text(&Value::Json(serde_json::json!({"a": [1, "b"]}))),
+            Some(spelled("{\"a\":[1,\"b\"]}"))
+        );
+    }
+
+    /// Measured on PostgreSQL 18 under `TimeZone` UTC and `DateStyle` ISO.
+    #[test]
+    fn a_carried_scalar_renders_as_postgresql_prints_it() {
+        use crate::backend::ScalarText;
+
+        let rendered = |value: &Value<Postgres>| match value {
+            Value::Uuid(uuid) => uuid.scalar_text().into_owned(),
+            Value::Timestamp(stamp) => stamp.scalar_text().into_owned(),
+            Value::TimestampTz(stamp) => stamp.scalar_text().into_owned(),
+            Value::Date(date) => date.scalar_text().into_owned(),
+            Value::Time(time) => time.scalar_text().into_owned(),
+            other => panic!("{other:?} is no carrier"),
+        };
+        for (written, declared, printed) in [
+            (
+                "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11",
+                DeclaredType::Uuid,
+                "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+            ),
+            (
+                "0044-03-15 12:00:00 BC",
+                DeclaredType::Timestamp,
+                "0044-03-15 12:00:00 BC",
+            ),
+            (
+                "2026-12-15 13:45:00.5+01",
+                DeclaredType::TimestampTz,
+                "2026-12-15 12:45:00.5+00",
+            ),
+            ("-infinity", DeclaredType::TimestampTz, "-infinity"),
+            ("5874897-12-31", DeclaredType::Date, "5874897-12-31"),
+            ("infinity", DeclaredType::Date, "infinity"),
+            ("24:00:00", DeclaredType::Time, "24:00:00"),
+        ] {
+            let value = read(written, declared).expect("PostgreSQL reads it");
+            assert_eq!(rendered(&value), printed, "{written}");
         }
     }
 

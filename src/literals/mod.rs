@@ -376,6 +376,49 @@ mod tests {
             <MySql as SqlLiteralParse>::parse_literal(&time, ScalarFamily::Time.into()),
             Ok(Value::Time(_))
         ));
+        let midnight = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).expect("a date");
+        assert_eq!(
+            <MySql as SqlLiteralParse>::parse_literal(&date, ScalarFamily::Date.into()).ok(),
+            Some(Value::Date(midnight))
+        );
+        assert_eq!(
+            SQLite::parse_literal(&tstz, ScalarFamily::TimestampTz.into()).ok(),
+            Some(Value::TimestampTz(
+                midnight.and_hms_opt(0, 0, 0).expect("midnight").and_utc()
+            ))
+        );
+    }
+
+    /// Measured on PostgreSQL 18: `iv = 1`, `u = 1`, `dt = 1` and `j = 1`
+    /// each raise `operator does not exist`.
+    #[test]
+    fn an_unquoted_literal_beside_a_postgres_quoted_type_is_a_type_error() {
+        let number = SqlValue::Number("1".to_string(), false);
+        for family in [
+            ScalarFamily::Interval,
+            ScalarFamily::Uuid,
+            ScalarFamily::Date,
+            ScalarFamily::Jsonb,
+        ] {
+            assert!(
+                matches!(
+                    Postgres::<Pg18>::parse_literal(&number, family.into()),
+                    Err(CompileError::TypeError(_))
+                ),
+                "{family:?}"
+            );
+        }
+    }
+
+    /// Measured on PostgreSQL 18: `j = '"\u0000"'` raises 22P05, although the
+    /// text is JSON.
+    #[test]
+    fn a_jsonb_literal_postgresql_refuses_is_a_type_error() {
+        let zero = SqlValue::SingleQuotedString("\"\\u0000\"".to_string());
+        assert!(matches!(
+            Postgres::<Pg18>::parse_literal(&zero, ScalarFamily::Jsonb.into()),
+            Err(CompileError::TypeError(_))
+        ));
     }
 
     /// Measured on PostgreSQL 18: `sm = '70000'` raises `smallint out of
