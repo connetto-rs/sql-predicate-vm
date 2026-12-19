@@ -1097,10 +1097,16 @@ where
                 return Err(negated_term_refusal());
             }
 
+            if caller_term::<B, DB>(expr, table_id, database, out)? {
+                return Ok(());
+            }
+
             // The row-value form compares several columns at once, and the
             // same relationship translates through the EXISTS spelling, so the
             // refusal names the respelling rather than a resolution problem.
-            if matches!(tested.as_ref(), Expr::Tuple(_)) {
+            if matches!(tested.as_ref(), Expr::Tuple(_))
+                && !is_lifted_caller::<B, DB>(expr, database)
+            {
                 return Err(CompileError::MembershipTermRefused(
                     "a row-value IN compares several columns at once, which SubQL serves \
                      through the EXISTS spelling instead: EXISTS (SELECT 1 FROM member m \
@@ -1422,10 +1428,22 @@ fn is_folded_constant<B: SqlLiteralParse>(expr: &Expr) -> bool {
     B::FOLDS_CONSTANTS && is_typed_constant(expr)
 }
 
-/// Whether `expr` compares a column with a call naming the caller. A call
-/// the backend folds is a constant instead.
+/// Whether `expr` compares columns with the caller. A call the backend
+/// folds is a constant instead.
 fn is_lifted_caller<B: SqlLiteralParse, DB: DatabaseLike>(expr: &Expr, database: &DB) -> bool {
-    shape::caller_comparison_sides(expr).is_some_and(|(_, call)| !B::folds_constant(call, database))
+    lifted_caller::<B, DB>(expr, database).is_some()
+}
+
+/// The comparison with the caller `expr` is, unless it is none or the
+/// backend folds its call to a constant.
+fn lifted_caller<'a, B: SqlLiteralParse, DB: DatabaseLike>(
+    expr: &'a Expr,
+    database: &DB,
+) -> Option<shape::CallerComparison<'a>> {
+    shape::caller_comparison(expr).filter(|comparison| match comparison.read {
+        shape::CallerRead::Call(call) => !B::folds_constant(call, database),
+        shape::CallerRead::Rows => true,
+    })
 }
 
 /// Whether a comparison [`is_lifted_caller`] lifts lies anywhere in `expr`.
@@ -1505,15 +1523,15 @@ fn unsupported_expression(expr: &Expr) -> CompileError {
     ))
 }
 
-/// Emit a term slot for `expr` when it compares a column of the subscribed
-/// table to the caller, and report whether it did.
+/// Emit a term slot for `expr` when it compares columns of the subscribed
+/// table with the caller, and report whether it did.
 ///
 /// Recognised structurally, a call the backend folds being a constant
 /// instead, so every caller accepts the same filters. Dispatch reads the
-/// compared column off the changed row, and the caller's values the request
+/// compared columns off the changed row, and the caller's values the request
 /// states are what the term admits. Whether the call names the caller, and
-/// whether it names one value or a set, is registration's question, answered
-/// by the deployment.
+/// whether it names one value, a set or a set of rows, is registration's
+/// question, answered by the deployment.
 fn caller_term<B, DB>(
     expr: &Expr,
     table_id: TableId,
@@ -1524,16 +1542,18 @@ where
     B: Backend + SqlLiteralParse,
     DB: DatabaseLike,
 {
-    let Some((column, call)) = shape::caller_comparison_sides(expr) else {
+    let Some(comparison) = lifted_caller::<B, DB>(expr, database) else {
         return Ok(false);
     };
-    if B::folds_constant(call, database) {
-        return Ok(false);
-    }
-    let Some(column) = resolve_column_ref::<B, DB>(column, table_id, database) else {
+    let Some(columns) = comparison
+        .columns
+        .iter()
+        .map(|column| resolve_column_ref::<B, DB>(column, table_id, database))
+        .collect::<Option<Vec<_>>>()
+    else {
         return Ok(false);
     };
-    let slot = out.term_slot(expr, alloc::vec![column])?;
+    let slot = out.term_slot(expr, columns)?;
     out.push(Instruction::TermTruth(slot));
     Ok(true)
 }
