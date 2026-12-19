@@ -13,7 +13,7 @@ use sqlparser::ast::{
     BinaryOperator, CastKind, Distinct, Expr, Fetch, ForClause, FormatClause, Function,
     FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, InTarget, LimitClause,
     LockClause, ObjectName, PipeOperator, Query, Select, SelectItem, SelectModifiers, SetExpr,
-    Setting, TableFactor, With,
+    Setting, TableFactor, WildcardAdditionalOptions, With,
 };
 
 /// Whether a `GROUP BY` is a served shape where the clause gate is applied.
@@ -413,8 +413,11 @@ pub(super) fn contains_matching(expr: &Expr, matches: &dyn Fn(&Expr) -> bool) ->
     }
 }
 
-/// Is there a subquery of any kind anywhere in `expr`?
-fn contains_subquery(expr: &Expr) -> bool {
+/// Is there a subquery anywhere in `expr` that reads more than the caller?
+///
+/// A comparison with the caller over the rows of a columnless table function
+/// names no table, so it adds no relationship to a membership subquery.
+fn contains_relationship_subquery(expr: &Expr) -> bool {
     contains_matching(expr, &|inner| {
         matches!(
             inner,
@@ -423,7 +426,7 @@ fn contains_subquery(expr: &Expr) -> bool {
                 ..
             } | Expr::Exists { .. }
                 | Expr::Subquery(_)
-        )
+        ) && !is_caller_comparison(inner)
     })
 }
 
@@ -519,49 +522,172 @@ fn is_literal_argument(expr: &Expr) -> bool {
     }
 }
 
-/// The column and the call of a comparison of a column to the caller.
+/// What a comparison with the caller reads the caller from.
+#[derive(Clone, Copy)]
+pub(crate) enum CallerRead<'a> {
+    /// A columnless call, naming one value or an array of them.
+    Call(&'a Expr),
+    /// The rows of a columnless table function, which no backend folds.
+    Rows,
+}
+
+/// A comparison of columns with the caller, as [`caller_comparison`]
+/// recognises it.
+pub(crate) struct CallerComparison<'a> {
+    /// The compared columns, in written order.
+    pub columns: &'a [Expr],
+    /// What the columns are compared with.
+    pub read: CallerRead<'a>,
+}
+
+/// The compared columns and the read of a comparison with the caller.
 ///
 /// `None` unless `expr` is one structurally. That is `<column> = <columnless
-/// call>` in either operand order, or `<column> = ANY(<columnless call>)`,
-/// the set-valued form of the same question, the call cast or not.
+/// call>` in either operand order, `<column> = ANY(<columnless call>)`, the
+/// set-valued form of the same question, the call cast or not, or `<column>
+/// IN (<row set>)` or `(<column>, ...) IN (<row set>)` over a subquery
+/// returning the rows of a columnless table function, as
+/// [`is_columnless_row_set`] reads it.
 ///
 /// Structural on purpose, mirroring the membership subquery. The form is
 /// recognised in every build, and whether the call names the caller, and
 /// whether the set is one the deployment declared, is registration's question.
 #[must_use]
-pub(crate) fn caller_comparison_sides(expr: &Expr) -> Option<(&Expr, &Expr)> {
+pub(crate) fn caller_comparison<'a>(expr: &'a Expr) -> Option<CallerComparison<'a>> {
     let is_column = |expr: &Expr| matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
+    let column = |expr: &'a Expr| is_column(expr).then(|| core::slice::from_ref(expr));
+    let call = |columns: &'a [Expr], call: &'a Expr| {
+        is_columnless_call(call).then_some(())?;
+        Some(CallerComparison {
+            columns,
+            read: CallerRead::Call(call),
+        })
+    };
     match expr {
         Expr::BinaryOp {
             left,
             op: BinaryOperator::Eq,
             right,
-        } => {
-            if is_column(left) && is_columnless_call(right) {
-                Some((left, right))
-            } else if is_column(right) && is_columnless_call(left) {
-                Some((right, left))
-            } else {
-                None
-            }
-        }
+        } => column(left)
+            .and_then(|columns| call(columns, right))
+            .or_else(|| column(right).and_then(|columns| call(columns, left))),
         Expr::AnyOp {
             left,
             compare_op: BinaryOperator::Eq,
             right,
             ..
-        } if is_column(left) && is_columnless_call(right) => Some((left, right)),
+        } => column(left).and_then(|columns| call(columns, right)),
+        Expr::In {
+            expr: tested,
+            target: InTarget::Subquery(query),
+            negated: false,
+            global: false,
+        } => {
+            let columns = match &**tested {
+                Expr::Tuple(columns) => columns.as_slice(),
+                column => core::slice::from_ref(column),
+            };
+            (columns.iter().all(is_column) && is_columnless_row_set(query, columns.len()))
+                .then_some(CallerComparison {
+                    columns,
+                    read: CallerRead::Rows,
+                })
+        }
         _ => None,
     }
 }
 
-/// Is `expr` a comparison of a column to the caller, structurally?
+/// Whether `query` returns `width` columns of the rows of one columnless
+/// table function and reads nothing of the query around it.
 ///
-/// That is `<column> = <columnless call>` in either operand order, or
-/// `<column> = ANY(<columnless call>)`, the call cast or not.
+/// That is `SELECT <fields> FROM <call> [[AS] <alias> [(<column> [<type>],
+/// ...)]]`, the call's arguments literals or columnless calls, as
+/// `jsonb_to_recordset(current_setting('app.link_ids', true)::jsonb) AS
+/// link(namespace_id uuid, id uuid)` writes them, with no `WHERE` and no
+/// clause the served-shape gate refuses. Each field is a column the alias
+/// lists, bare or qualified by the alias, since a bare name the alias does
+/// not list names a column of the outer query. `*` returns every column the
+/// alias lists, or, where it lists none, whatever the call returns, which
+/// registration measures against the compared row.
+fn is_columnless_row_set(query: &Query, width: usize) -> bool {
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return false;
+    };
+    let [from] = select.from.as_slice() else {
+        return false;
+    };
+    let TableFactor::Table {
+        alias,
+        args: Some(args),
+        with_hints,
+        version: None,
+        with_ordinality: false,
+        partitions,
+        json_path: None,
+        sample: None,
+        index_directives,
+        name: _,
+        inheritance: None,
+    } = &from.relation
+    else {
+        return false;
+    };
+    let alias_columns = alias
+        .as_ref()
+        .map_or(&[][..], |alias| alias.columns.as_slice());
+    let same = |left: &Ident, right: &Ident| {
+        identifiers_match(
+            &left.value,
+            left.quote_style.is_some(),
+            &right.value,
+            right.quote_style.is_some(),
+        )
+    };
+    let returns_alias_column = |field: &SelectItem| match field {
+        SelectItem::UnnamedExpr(Expr::Identifier(name)) => {
+            alias_columns.iter().any(|column| same(&column.name, name))
+        }
+        SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => match parts.as_slice() {
+            [qualifier, _] => alias
+                .as_ref()
+                .is_some_and(|alias| same(&alias.name, qualifier)),
+            _ => false,
+        },
+        _ => false,
+    };
+    let fields_returned = match select.projection.as_slice() {
+        [SelectItem::Wildcard(options)] => {
+            *options == WildcardAdditionalOptions::default()
+                && (alias_columns.is_empty() || alias_columns.len() == width)
+        }
+        fields => fields.len() == width && fields.iter().all(returns_alias_column),
+    };
+    fields_returned
+        && from.joins.is_empty()
+        && with_hints.is_empty()
+        && partitions.is_empty()
+        && index_directives.is_empty()
+        && args.settings.is_none()
+        && alias.as_ref().is_none_or(|alias| alias.at.is_none())
+        && args.args.iter().all(|argument| match argument {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(inner)) => {
+                is_literal_argument(inner) || is_columnless_call(inner)
+            }
+            _ => false,
+        })
+        && select.selection.is_none()
+        && check_served_clauses(&QueryClauses::of(query), select, Grouping::Refused).is_ok()
+}
+
+/// Is `expr` a comparison of columns with the caller, structurally?
+///
+/// That is `<column> = <columnless call>` in either operand order,
+/// `<column> = ANY(<columnless call>)`, the call cast or not, or `<column>
+/// IN (<row set>)` or `(<column>, ...) IN (<row set>)` over the rows of a
+/// columnless table function.
 #[must_use]
 pub fn is_caller_comparison(expr: &Expr) -> bool {
-    caller_comparison_sides(expr).is_some()
+    caller_comparison(expr).is_some()
 }
 
 /// Enforce the bounded form a membership subquery has to take.
@@ -570,7 +696,8 @@ pub fn is_caller_comparison(expr: &Expr) -> bool {
 /// [`single_table_select`] rule, plus two things only a subquery can get wrong:
 /// it projects exactly one value, since the tested value is matched against
 /// that one value, and it nests nothing, since one subscription tracks one
-/// relationship.
+/// relationship. A comparison with the caller over a set of rows the request
+/// carries reads no table, so it nests nothing in that sense.
 ///
 /// Whether the projected value is a column, and whether the relationship is one
 /// SubQL can serve, are not decided here.
@@ -590,7 +717,11 @@ pub(super) fn check_membership_subquery_bound(query: &Query) -> Result<(), Compi
         }
     }
 
-    if select.selection.as_ref().is_some_and(contains_subquery) {
+    if select
+        .selection
+        .as_ref()
+        .is_some_and(contains_relationship_subquery)
+    {
         return Err(CompileError::UnsupportedSql(
             "A membership subquery cannot contain another subquery. SubQL tracks one \
              relationship for the subscription, and a nested subquery names a second one it \
@@ -731,7 +862,11 @@ pub fn membership_exists_parts<'a, B: crate::backend::Backend, DB: DatabaseLike>
 ) -> Result<ExistsParts<'a>, CompileError> {
     let (select, member_name) =
         single_table_select(&query.body, &QueryClauses::of(query), Grouping::Refused)?;
-    if select.selection.as_ref().is_some_and(contains_subquery) {
+    if select
+        .selection
+        .as_ref()
+        .is_some_and(contains_relationship_subquery)
+    {
         return Err(CompileError::UnsupportedSql(
             "A membership subquery cannot contain another subquery. SubQL tracks one \
              relationship for the subscription, and a nested subquery names a second one it \
@@ -814,7 +949,12 @@ pub fn membership_exists_parts<'a, B: crate::backend::Backend, DB: DatabaseLike>
     let mut pairs = Vec::new();
     let mut caller: Option<(&Expr, &Expr)> = None;
     for conjunct in flat {
-        if let Some((column_side, _)) = caller_comparison_sides(conjunct) {
+        if let Some(comparison) = caller_comparison(conjunct) {
+            let [column_side] = comparison.columns else {
+                return Err(exists_refusal(
+                    "compares the caller with several membership columns at once",
+                ));
+            };
             if caller.is_some() {
                 return Err(exists_refusal("compares the caller twice"));
             }
@@ -979,6 +1119,33 @@ mod membership_naming_tests {
         assert!(error
             .to_string()
             .contains("neither a pair equality nor a caller comparison"));
+    }
+
+    /// A caller conjunct comparing several membership columns with a set of
+    /// rows is refused, since the seed read projects one subject column.
+    #[test]
+    fn a_row_valued_caller_conjunct_is_refused() {
+        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
+        let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
+        let subquery = exists_subquery(
+            r#"SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM "my.shares" s
+               WHERE s.doc_id = docs.id
+                 AND (s.viewer, s.doc_id) IN (SELECT link.viewer, link.doc_id
+                     FROM jsonb_to_recordset(current_setting('app.links', true)::jsonb)
+                         AS link(viewer text, doc_id int)))"#,
+        );
+
+        let Err(error) =
+            membership_exists_parts::<crate::backend::Postgres, _>(&subquery, docs, &db)
+        else {
+            panic!("a row-valued caller conjunct names no single subject column");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("compares the caller with several membership columns at once"),
+            "{error:?}"
+        );
     }
 
     /// A three-part name is refused rather than read as its last two parts.

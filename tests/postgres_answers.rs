@@ -736,6 +736,100 @@ fn only_a_set_reading_the_session_is_a_caller_term() {
     assert!(session.terms[0].compares_the_caller());
 }
 
+/// The rows a request carries as JSON, read through `jsonb_to_recordset`.
+const LINK_ROWS: &str = "jsonb_to_recordset(current_setting('app.link_ids', true)::jsonb) \
+                         AS link(namespace_id uuid, id integer)";
+
+/// A column or a row of columns compared with a set of rows the request
+/// carries is one caller term over those columns, in the order the row
+/// writes them.
+#[test]
+fn a_comparison_with_a_set_of_rows_is_one_caller_term() {
+    let database = database();
+    let table = catalog::table_id::<Postgres, _>(&database, "t").expect("table t");
+    let column = |name| catalog::column_id::<Postgres, _>(&database, table, name).expect(name);
+    for (condition, columns) in [
+        (
+            format!("(u, i) IN (SELECT link.namespace_id, link.id FROM {LINK_ROWS})"),
+            vec![column("u"), column("i")],
+        ),
+        (
+            format!("(i, u) IN (SELECT id, namespace_id FROM {LINK_ROWS})"),
+            vec![column("i"), column("u")],
+        ),
+        (
+            format!("(u, i) IN (SELECT * FROM {LINK_ROWS})"),
+            vec![column("u"), column("i")],
+        ),
+        (
+            "i IN (SELECT link.id FROM \
+             jsonb_to_recordset(current_setting('app.link_ids', true)::jsonb) \
+             AS link(id integer))"
+                .to_string(),
+            vec![column("i")],
+        ),
+    ] {
+        let compiled = compiled(&condition, &database).expect(&condition);
+        let [term] = compiled.terms.as_slice() else {
+            panic!("{condition}: one term");
+        };
+        assert!(term.compares_the_caller(), "{condition}");
+        assert_eq!(term.columns, columns, "{condition}");
+    }
+}
+
+/// A subquery whose fields reach past the rows of its call reads the row
+/// being matched, so it is no set the request carries.
+#[test]
+fn a_row_set_reading_the_outer_row_is_no_caller_term() {
+    let database = database();
+    for condition in [
+        format!("(u, i) IN (SELECT link.namespace_id, b FROM {LINK_ROWS})"),
+        format!("(u, i) IN (SELECT link.namespace_id, link.id FROM {LINK_ROWS} WHERE link.id = i)"),
+        "(u, i) IN (SELECT link.namespace_id, link.id \
+         FROM jsonb_to_recordset(j) AS link(namespace_id uuid, id integer))"
+            .to_string(),
+        format!("(u, i) IN (SELECT link.namespace_id FROM {LINK_ROWS})"),
+        format!("(u, i) NOT IN (SELECT link.namespace_id, link.id FROM {LINK_ROWS})"),
+    ] {
+        assert!(compiled(&condition, &database).is_err(), "{condition}");
+    }
+}
+
+/// A membership subquery comparing its own columns with a set of rows the
+/// request carries tracks one relationship, while one reading a second
+/// table there tracks two.
+#[test]
+fn a_membership_subquery_may_compare_the_caller_with_a_set_of_rows() {
+    let database = database();
+    let served = compiled(
+        &format!(
+            "i IN (SELECT resource_id FROM grants \
+             WHERE resource_namespace_id = 'a18f0000-0000-4000-8000-000000000000' \
+             AND (grantee_namespace_id, grantee_id) IN \
+             (SELECT link.namespace_id, link.id FROM {LINK_ROWS}))"
+        ),
+        &database,
+    )
+    .expect("the caller's rows name no second relationship");
+    let [term] = served.terms.as_slice() else {
+        panic!("one term");
+    };
+    assert!(!term.compares_the_caller());
+
+    let refused = compiled(
+        "i IN (SELECT resource_id FROM grants \
+         WHERE (grantee_namespace_id, grantee_id) IN (SELECT namespace_id, id FROM links))",
+        &database,
+    );
+    assert!(
+        matches!(&refused, Err(CompileError::UnsupportedSql(message))
+            if message.contains("cannot contain another subquery")),
+        "{:?}",
+        refused.map(|compiled| compiled.terms)
+    );
+}
+
 #[test]
 fn the_vm_gives_postgresql_answers() {
     let database = database();
