@@ -1135,16 +1135,13 @@ mod membership_naming_tests {
                          AS link(viewer text, doc_id int)))"#,
         );
 
-        let Err(error) =
-            membership_exists_parts::<crate::backend::Postgres, _>(&subquery, docs, &db)
-        else {
-            panic!("a row-valued caller conjunct names no single subject column");
-        };
+        let refused = membership_exists_parts::<crate::backend::Postgres, _>(&subquery, docs, &db);
         assert!(
-            error
+            refused.as_ref().is_err_and(|error| error
                 .to_string()
-                .contains("compares the caller with several membership columns at once"),
-            "{error:?}"
+                .contains("compares the caller with several membership columns at once")),
+            "{:?}",
+            refused.err()
         );
     }
 

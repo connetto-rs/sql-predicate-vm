@@ -796,6 +796,48 @@ fn a_row_set_reading_the_outer_row_is_no_caller_term() {
     }
 }
 
+/// A row set written as more than one plain read of the call's columns, or
+/// passing the call a named argument, is no set the request carries.
+#[test]
+fn a_row_set_beyond_the_plain_read_is_no_caller_term() {
+    let database = database();
+    for condition in [
+        format!(
+            "(u, i) IN (SELECT link.namespace_id, link.id FROM {LINK_ROWS} \
+             UNION SELECT link.namespace_id, link.id FROM {LINK_ROWS})"
+        ),
+        format!("(u, i) IN (SELECT link.namespace_id, t.link.id FROM {LINK_ROWS})"),
+        format!("(u, i) IN (SELECT link.namespace_id, link.id + 1 FROM {LINK_ROWS})"),
+        "(u, i) IN (SELECT link.namespace_id, link.id \
+         FROM jsonb_to_recordset(from_json => current_setting('app.link_ids', true)::jsonb) \
+         AS link(namespace_id uuid, id integer))"
+            .to_string(),
+    ] {
+        assert!(compiled(&condition, &database).is_err(), "{condition}");
+    }
+}
+
+/// A comparison with a set of rows takes a term slot like any other, so a
+/// fifth term is refused.
+#[test]
+fn a_row_set_comparison_counts_against_the_term_cap() {
+    let database = database();
+    let refused = compiled(
+        &format!(
+            "i = current_setting('app.a')::integer AND s = current_setting('app.b') \
+             AND t = current_setting('app.c') AND v = current_setting('app.d') \
+             AND (u, b) IN (SELECT link.namespace_id, link.id FROM {LINK_ROWS})"
+        ),
+        &database,
+    );
+    assert!(
+        matches!(&refused, Err(CompileError::MembershipTermRefused(message))
+            if message.contains("at most 4 membership terms")),
+        "{:?}",
+        refused.map(|compiled| compiled.terms)
+    );
+}
+
 /// A membership subquery comparing its own columns with a set of rows the
 /// request carries tracks one relationship, while one reading a second
 /// table there tracks two.
