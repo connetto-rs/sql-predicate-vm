@@ -691,29 +691,37 @@ pub fn is_caller_comparison(expr: &Expr) -> bool {
 
 /// Enforce the bounded form a membership subquery has to take.
 ///
-/// The inner query is bounded exactly as the outer statement is, by the same
-/// [`single_table_select`] rule, plus two things only a subquery can get wrong:
-/// it projects exactly one value, since the tested value is matched against
-/// that one value, and it nests nothing, since one subscription tracks one
-/// relationship. A comparison with the caller over a set of rows the request
-/// carries reads no table, so it nests nothing in that sense.
-///
-/// Whether the projected value is a column, and whether the relationship is one
-/// SubQL can serve, are not decided here.
-pub(super) fn check_membership_subquery_bound(query: &Query) -> Result<(), CompileError> {
+/// The inner query is bounded as the outer statement is, by
+/// [`single_table_select`], projects one value per tested column and nests no
+/// relationship subquery.
+pub(super) fn check_membership_subquery_bound(
+    query: &Query,
+    width: usize,
+) -> Result<(), CompileError> {
     let (select, _) =
         single_table_select(&query.body, &QueryClauses::of(query), Grouping::Refused)?;
 
-    match select.projection.as_slice() {
-        [SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }] => {}
-        _ => {
-            return Err(CompileError::UnsupportedSql(
-                "A membership subquery must select exactly one column. SubQL matches the \
-                 tested value against that one column, so a wildcard or a second column has \
+    let projects_values = select.projection.len() == width
+        && select.projection.iter().all(|field| {
+            matches!(
+                field,
+                SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+            )
+        });
+    if !projects_values {
+        return Err(CompileError::UnsupportedSql(if width == 1 {
+            "A membership subquery must select exactly one column. SubQL matches the \
+             tested value against that one column, so a wildcard or a second column has \
+             nothing to match."
+                .to_string()
+        } else {
+            format!(
+                "A row-valued membership subquery must select as many columns as the tested \
+                 row, here {width}. SubQL matches each tested column against the selected \
+                 column in the same place, so a wildcard or a column more or fewer has \
                  nothing to match."
-                    .to_string(),
-            ))
-        }
+            )
+        }));
     }
 
     if select

@@ -1047,20 +1047,15 @@ where
                 return Ok(());
             }
 
-            // The row-value form compares several columns at once, and the
-            // same relationship translates through the EXISTS spelling, so the
-            // refusal names the respelling rather than a resolution problem.
-            if matches!(tested.as_ref(), Expr::Tuple(_)) && !is_lifted_caller::<B>(expr, database) {
-                return Err(CompileError::MembershipTermRefused(
-                    "a row-value IN compares several columns at once, which SubQL serves \
-                     through the EXISTS spelling instead: EXISTS (SELECT 1 FROM member m \
-                     WHERE m.k1 = t.a AND m.k2 = t.b AND m.user = current_setting(...)), \
-                     with one equality per column"
-                        .to_string(),
-                ));
-            }
-
-            let Some(column) = resolve_column_ref::<B>(tested, table_id, database) else {
+            let tested = match tested.as_ref() {
+                Expr::Tuple(fields) => fields.as_slice(),
+                column => core::slice::from_ref(column),
+            };
+            let Some(columns) = tested
+                .iter()
+                .map(|field| resolve_column_ref::<B>(field, table_id, database))
+                .collect::<Option<Vec<_>>>()
+            else {
                 return Err(CompileError::UnsupportedSql(
                     "A membership subquery must test a column of the subscribed table. SubQL \
                      reads that column off each changed row to decide which subscribers the row \
@@ -1069,16 +1064,12 @@ where
                 ));
             };
 
-            shape::check_membership_subquery_bound(subquery)?;
+            shape::check_membership_subquery_bound(subquery, columns.len())?;
 
-            let slot = out.term_slot(expr, std::vec![column])?;
+            let slot = out.term_slot(expr, columns)?;
             out.push(Instruction::TermTruth(slot));
         }
 
-        // The EXISTS spelling of the same membership, and the only spelling of
-        // one whose linking key spans several columns. The bounded form is
-        // recognized here, in every build, and the bound itself says what is
-        // wrong with anything outside it.
         Expr::Exists { subquery, negated } => {
             if *negated {
                 return Err(negated_term_refusal());
