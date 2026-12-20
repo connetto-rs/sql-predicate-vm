@@ -1023,6 +1023,19 @@ fn a_comparison_with_a_set_of_rows_is_one_caller_term() {
     }
 }
 
+/// Asserts `condition` is refused or compiles to no term comparing the caller.
+fn assert_no_caller_term(condition: &str, database: &PgDieselDatabase) {
+    if let Ok(compiled) = compiled(condition, database) {
+        assert!(
+            compiled
+                .terms
+                .iter()
+                .all(|term| !term.compares_the_caller()),
+            "{condition}"
+        );
+    }
+}
+
 /// A subquery whose fields reach past the rows of its call reads the row
 /// being matched, so it is no set the request carries.
 #[test]
@@ -1037,7 +1050,7 @@ fn a_row_set_reading_the_outer_row_is_no_caller_term() {
         format!("(u, i) IN (SELECT link.namespace_id FROM {LINK_ROWS})"),
         format!("(u, i) NOT IN (SELECT link.namespace_id, link.id FROM {LINK_ROWS})"),
     ] {
-        assert!(compiled(&condition, &database).is_err(), "{condition}");
+        assert_no_caller_term(&condition, &database);
     }
 }
 
@@ -1058,29 +1071,36 @@ fn a_row_set_beyond_the_plain_read_is_no_caller_term() {
          AS link(namespace_id uuid, id integer))"
             .to_string(),
     ] {
-        assert!(compiled(&condition, &database).is_err(), "{condition}");
+        assert_no_caller_term(&condition, &database);
     }
 }
 
-/// A comparison with a set of rows takes a term slot like any other, so a
-/// fifth term is refused.
+/// A row-valued caller comparison or membership subquery takes a term slot
+/// like any other, so a fifth term is refused.
 #[test]
-fn a_row_set_comparison_counts_against_the_term_cap() {
+fn a_row_valued_term_counts_against_the_term_cap() {
     let database = database();
-    let refused = compiled(
-        &format!(
-            "i = current_setting('app.a')::integer AND s = current_setting('app.b') \
-             AND t = current_setting('app.c') AND v = current_setting('app.d') \
-             AND (u, b) IN (SELECT link.namespace_id, link.id FROM {LINK_ROWS})"
-        ),
-        &database,
-    );
-    assert!(
-        matches!(&refused, Err(CompileError::MembershipTermRefused(message))
-            if message.contains("at most 4 membership terms")),
-        "{:?}",
-        refused.map(|compiled| compiled.terms)
-    );
+    for fifth in [
+        format!("(u, b) IN (SELECT link.namespace_id, link.id FROM {LINK_ROWS})"),
+        "(u, b) IN (SELECT resource_namespace_id, resource_id FROM grants \
+         WHERE grantee = current_setting('app.user_id', true))"
+            .to_string(),
+    ] {
+        let refused = compiled(
+            &format!(
+                "i = current_setting('app.a')::integer AND s = current_setting('app.b') \
+                 AND t = current_setting('app.c') AND v = current_setting('app.d') \
+                 AND {fifth}"
+            ),
+            &database,
+        );
+        assert!(
+            matches!(&refused, Err(CompileError::MembershipTermRefused(message))
+                if message.contains("at most 4 membership terms")),
+            "{fifth}: {:?}",
+            refused.map(|compiled| compiled.terms)
+        );
+    }
 }
 
 /// A membership subquery comparing its own columns with a set of rows the
@@ -1115,6 +1135,97 @@ fn a_membership_subquery_may_compare_the_caller_with_a_set_of_rows() {
         "{:?}",
         refused.map(|compiled| compiled.terms)
     );
+}
+
+/// A row of columns tested against a membership subquery is one term over
+/// those columns, in the order the row writes them, whatever the subquery's
+/// condition compares with the caller.
+#[test]
+fn a_row_valued_membership_subquery_is_one_term_over_its_columns() {
+    let database = database();
+    let table = catalog::table_id::<Postgres>(&database, "t").expect("table t");
+    let column = |name| catalog::column_id::<Postgres>(&database, table, name).expect(name);
+    for (condition, columns) in [
+        (
+            format!(
+                "(u, i) IN (SELECT resource_namespace_id, resource_id FROM grants \
+                 WHERE (grantee_namespace_id, grantee_id) IN \
+                 (SELECT link.namespace_id, link.id FROM {LINK_ROWS}))"
+            ),
+            vec![column("u"), column("i")],
+        ),
+        (
+            "(i, u) IN (SELECT g.resource_id, g.resource_namespace_id AS namespace FROM grants g \
+             WHERE g.grantee = current_setting('app.user_id', true))"
+                .to_string(),
+            vec![column("i"), column("u")],
+        ),
+        (
+            "(u, i, s) IN (SELECT resource_namespace_id, resource_id, kind FROM grants \
+             WHERE grantee = ANY(string_to_array(current_setting('app.subjects', true), ',')))"
+                .to_string(),
+            vec![column("u"), column("i"), column("s")],
+        ),
+    ] {
+        let compiled = compiled(&condition, &database).expect(&condition);
+        let [term] = compiled.terms.as_slice() else {
+            panic!("{condition}: one term");
+        };
+        assert!(!term.compares_the_caller(), "{condition}");
+        assert_eq!(term.columns, columns, "{condition}");
+    }
+}
+
+/// A row-valued membership subquery is bounded as the one-column form is,
+/// its projection as wide as the tested row.
+#[test]
+fn a_row_valued_membership_subquery_keeps_the_membership_bound() {
+    let database = database();
+    for (condition, refusal) in [
+        (
+            "i IN (SELECT resource_namespace_id, resource_id FROM grants \
+             WHERE grantee = current_setting('app.user_id', true))",
+            "exactly one column",
+        ),
+        (
+            "(u, i) IN (SELECT resource_id FROM grants \
+             WHERE grantee = current_setting('app.user_id', true))",
+            "as many columns as the tested row",
+        ),
+        (
+            "(u, i) IN (SELECT resource_namespace_id, resource_id, kind FROM grants \
+             WHERE grantee = current_setting('app.user_id', true))",
+            "as many columns as the tested row",
+        ),
+        (
+            "(u, i) IN (SELECT * FROM grants \
+             WHERE grantee = current_setting('app.user_id', true))",
+            "as many columns as the tested row",
+        ),
+        (
+            "(u, i + 1) IN (SELECT resource_namespace_id, resource_id FROM grants \
+             WHERE grantee = current_setting('app.user_id', true))",
+            "must test a column of the subscribed table",
+        ),
+        (
+            "(u, i) IN (SELECT resource_namespace_id, resource_id FROM grants \
+             WHERE (grantee_namespace_id, grantee_id) IN (SELECT namespace_id, id FROM links))",
+            "cannot contain another subquery",
+        ),
+        (
+            "(u, i) NOT IN (SELECT resource_namespace_id, resource_id FROM grants \
+             WHERE grantee = current_setting('app.user_id', true))",
+            "negated membership subquery",
+        ),
+    ] {
+        let refused = compiled(condition, &database);
+        assert!(
+            matches!(&refused, Err(CompileError::UnsupportedSql(message))
+                if message.contains(refusal)),
+            "{condition}: {:?}",
+            refused.map(|compiled| compiled.terms)
+        );
+    }
 }
 
 #[test]
