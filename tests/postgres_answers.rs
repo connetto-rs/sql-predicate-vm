@@ -12,8 +12,11 @@ use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
+/// The enumerated type column `e` declares, its labels in declaration order.
+const MOOD: &str = "mood AS ENUM ('sad', 'ok', 'happy')";
+
 /// The columns of table `t`, in declaration order.
-const COLUMNS: [(&str, &str); 19] = [
+const COLUMNS: [(&str, &str); 22] = [
     ("i", "integer"),
     ("b", "bigint"),
     ("sm", "smallint"),
@@ -33,6 +36,9 @@ const COLUMNS: [(&str, &str); 19] = [
     ("u", "uuid"),
     ("by", "bytea"),
     ("j", "jsonb"),
+    ("p", "point"),
+    ("e", "mood"),
+    ("a", "bigint[][]"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,6 +276,23 @@ const CASES: &[Case] = &[
     case("bo OR i > 0", &[("bo", "f")], Null),
     case("NOT (bo OR i > 0)", &[("bo", "f"), ("i", "0")], True),
     case("bo < true", &[("bo", "f")], True),
+    case("bo IS NOT UNKNOWN", &[("bo", "t")], True),
+    case("(i = 1) IS NULL", &[], True),
+    case("(i = 1) IS NOT NULL", &[("i", "1")], True),
+    // Arithmetic over literals and NULL.
+    case("i = 1 + NULL", &[("i", "1")], Null),
+    case("i = NULL + 1", &[("i", "1")], Null),
+    case("i + NULL = 1", &[("i", "1")], Null),
+    case("i = (1) + (2)", &[("i", "3")], True),
+    case("i = -(1) + 2", &[("i", "1")], True),
+    case("t.i = 1", &[("i", "1")], True),
+    case(
+        "(i, b) IN ((1, 2), (3, 4))",
+        &[("i", "1"), ("b", "2")],
+        True,
+    ),
+    case("(i, b) NOT IN ((1, 2))", &[("i", "1"), ("b", "2")], False),
+    case("'a' = 'a'", &[], True),
     // Dates, times and intervals.
     case("dt = '2026-12-15'", &[("dt", "2026-12-15")], True),
     case("dt > '2026-12-14'", &[("dt", "2026-12-15")], True),
@@ -330,6 +353,18 @@ const CASES: &[Case] = &[
     case("iv > INTERVAL '1 month'", &[("iv", "31 days")], True),
     case("iv = INTERVAL '30 days'", &[("iv", "1 mon")], True),
     case("iv < INTERVAL '0'", &[("iv", "-00:00:01")], True),
+    case("iv / 2 = INTERVAL '12 hours'", &[("iv", "1 day")], True),
+    case("iv * 2 = INTERVAL '2 days'", &[("iv", "1 day")], True),
+    case("2 * iv = INTERVAL '2 days'", &[("iv", "1 day")], True),
+    case("iv / 0 = iv", &[("iv", "1 day")], Raises("22012")),
+    case("-iv = INTERVAL '-1 day'", &[("iv", "1 day")], True),
+    case(
+        "iv = INTERVAL '1 day' + INTERVAL '1 hour'",
+        &[("iv", "1 day 01:00:00")],
+        True,
+    ),
+    case("iv IN (INTERVAL '1 day')", &[("iv", "1 day")], True),
+    case("ts + NULL > ts", &[("ts", "2026-01-01 00:00:00")], Null),
     // Uuid, bytea and jsonb.
     case(
         "u = '0b8ea0c1-7a5e-4b1f-9c2d-3e4f5a6b7c8d'",
@@ -499,6 +534,13 @@ const CASES: &[Case] = &[
         &[("dt", "5874897-01-01")],
         Raises("22008"),
     ),
+    // Enumerated labels, ordered as the type declares them.
+    case("e = 'ok'", &[("e", "ok")], True),
+    case("e = 'ok'", &[], Null),
+    case("e < 'ok'", &[("e", "happy")], False),
+    case("e > 'ok'", &[("e", "happy")], True),
+    case("e < 'ok'", &[("e", "sad")], True),
+    case("e IN ('sad', 'happy')", &[("e", "happy")], True),
 ];
 
 /// Typed constants whose cast PostgreSQL raises on, each with the SQLSTATE it
@@ -615,6 +657,131 @@ const ROUTED: &[Case] = &[
         &[("s", "1")],
         Raises("42883"),
     ),
+    case("(i = 1) = bo", &[("i", "1"), ("bo", "t")], True),
+    case("bo = (i = 1)", &[("i", "1"), ("bo", "t")], True),
+    case("(i = 1) IN (true)", &[("i", "1")], True),
+    case(
+        "(i = 1) BETWEEN bo AND bo",
+        &[("i", "1"), ("bo", "t")],
+        True,
+    ),
+    case(
+        "(i = 1) IS DISTINCT FROM bo",
+        &[("i", "1"), ("bo", "t")],
+        False,
+    ),
+    case(
+        "bo IS DISTINCT FROM (i = 1)",
+        &[("i", "1"), ("bo", "t")],
+        False,
+    ),
+    case("1 IN (1, 2)", &[], True),
+    case("1 BETWEEN 0 AND 2", &[], True),
+    case("i + 1 IN (SELECT 1)", &[("i", "0")], True),
+    case("EXISTS (SELECT 1)", &[], True),
+    case("NOT EXISTS (SELECT 1)", &[], False),
+    case("i = ANY(ARRAY[b])", &[("i", "1"), ("b", "1")], True),
+    case("p IS NULL", &[], True),
+    case("COALESCE(i) = 1", &[("i", "1")], True),
+    case("COALESCE(i, b) = i", &[("i", "1")], True),
+    case("COALESCE(p, p) IS NULL", &[], True),
+    case("COALESCE(by, by) = '\\x01'", &[("by", "\\x01")], True),
+    case("'a' < 'b'", &[], True),
+    case("n % 2 = 1", &[("n", "3")], True),
+];
+
+/// Conditions PostgreSQL raises on for every row, which the VM does not
+/// compile.
+const REFUSED: &[Case] = &[
+    case("i <=> 1", &[("i", "1")], Raises("42883")),
+    case("e LIKE 'o%'", &[("e", "ok")], Raises("42883")),
+    case("e = s", &[("e", "ok"), ("s", "ok")], Raises("42883")),
+    case("e = 'nope'", &[("e", "ok")], Raises("22P02")),
+    case("i AND bo", &[("i", "1"), ("bo", "t")], Raises("42804")),
+    case("bo AND i", &[("i", "1"), ("bo", "t")], Raises("42804")),
+    case("i OR bo", &[("i", "1"), ("bo", "t")], Raises("42804")),
+    case("bo OR i", &[("i", "1"), ("bo", "f")], Raises("42804")),
+    case("NOT i", &[("i", "1")], Raises("42804")),
+    case("i IS TRUE", &[("i", "1")], Raises("42804")),
+    case("CAST(1 AS integer) IS TRUE", &[], Raises("42804")),
+    case(
+        "i = 'x' AND bo",
+        &[("i", "1"), ("bo", "t")],
+        Raises("22P02"),
+    ),
+    case("i = 'x' OR bo", &[("i", "1"), ("bo", "t")], Raises("22P02")),
+    case("i = 1 + 'a'", &[("i", "1")], Raises("22P02")),
+    case("i BETWEEN 'x' AND 2", &[("i", "1")], Raises("22P02")),
+    case("i BETWEEN 1 AND 'x'", &[("i", "1")], Raises("22P02")),
+    case("s = 1 + 2", &[("s", "3")], Raises("42883")),
+    case("s + 1 = 2", &[("s", "1")], Raises("42883")),
+    case("1 + s = 2", &[("s", "1")], Raises("42883")),
+    case("+s = 'a'", &[("s", "a")], Raises("42883")),
+    case("-s = 'a'", &[("s", "a")], Raises("42883")),
+    case("d % 2 = 1", &[("d", "3")], Raises("42883")),
+    case("NULL + NULL = i", &[("i", "1")], Raises("42725")),
+    case("-NULL = i", &[("i", "1")], Raises("42725")),
+    case("i = INTERVAL '1 day'", &[("i", "1")], Raises("42883")),
+    case("iv = INTERVAL 'bogus'", &[("iv", "1 day")], Raises("22007")),
+    case(
+        "INTERVAL 'bogus' + ts > ts",
+        &[("ts", "2026-01-01 00:00:00")],
+        Raises("22007"),
+    ),
+    case(
+        "ts + INTERVAL 'bogus' > ts",
+        &[("ts", "2026-01-01 00:00:00")],
+        Raises("22007"),
+    ),
+    case(
+        "ts - NULL > ts",
+        &[("ts", "2026-01-01 00:00:00")],
+        Raises("42883"),
+    ),
+    case("CAST('1' AS text) = i", &[("i", "1")], Raises("42883")),
+    case("i IN (CAST('1' AS text))", &[("i", "1")], Raises("42883")),
+    case(
+        "i BETWEEN CAST('1' AS text) AND 2",
+        &[("i", "1")],
+        Raises("42883"),
+    ),
+    case(
+        "CAST('1' AS text) IS NOT DISTINCT FROM i",
+        &[("i", "1")],
+        Raises("42883"),
+    ),
+    case(
+        "i IS NOT DISTINCT FROM CAST('1' AS text)",
+        &[("i", "1")],
+        Raises("42883"),
+    ),
+    case("COALESCE(i, b) = 'x'", &[("i", "1")], Raises("22P02")),
+    case("COALESCE(i, b) IN ('x')", &[("i", "1")], Raises("22P02")),
+    case(
+        "COALESCE(i, b) BETWEEN 'a' AND 'b'",
+        &[("i", "1")],
+        Raises("22P02"),
+    ),
+    case(
+        "COALESCE(i, b) IS DISTINCT FROM 'x'",
+        &[("i", "1")],
+        Raises("22P02"),
+    ),
+    case("COALESCE(zz, i) = 1", &[("i", "1")], Raises("42703")),
+    case("zz = 1", &[], Raises("42703")),
+    case("t.zz = 1", &[], Raises("42703")),
+    case("x.zz = 1", &[], Raises("42P01")),
+    case("zz IN (1)", &[], Raises("42703")),
+    case("zz BETWEEN 1 AND 2", &[], Raises("42703")),
+    case("zz IS NULL", &[], Raises("42703")),
+    case("zz IS NOT NULL", &[], Raises("42703")),
+    case("zz IS TRUE", &[], Raises("42703")),
+    case("NOT zz", &[], Raises("42703")),
+    case("zz = current_setting('app.a')", &[], Raises("42703")),
+    case("(i = 1) LIKE 'a'", &[("i", "1")], Raises("42883")),
+    case("i LIKE 'a'", &[("i", "1")], Raises("42883")),
+    case("s LIKE 'a' ESCAPE s", &[("s", "a")], Raises("22025")),
+    case("s LIKE 'a' ESCAPE 'ab'", &[("s", "a")], Raises("22025")),
 ];
 
 fn database() -> ParserDB {
@@ -625,7 +792,7 @@ fn database() -> ParserDB {
         .join(", ");
     ParserDB::parse(
         &PostgreSqlDialect {},
-        &format!("CREATE TABLE t ({columns});"),
+        &format!("CREATE TYPE {MOOD}; CREATE TABLE t ({columns});"),
     )
     .expect("the table parses")
 }
@@ -919,6 +1086,17 @@ fn a_literal_read_by_the_session_or_the_clock_is_left_to_postgresql() {
 }
 
 #[test]
+fn a_condition_postgresql_raises_on_for_every_row_is_not_compiled() {
+    let database = database();
+    let served = REFUSED
+        .iter()
+        .filter(|case| compiled(case.condition, &database).is_ok())
+        .map(|case| case.condition)
+        .collect::<Vec<_>>();
+    assert!(served.is_empty(), "compiled:\n{}", served.join("\n"));
+}
+
+#[test]
 fn a_condition_the_vm_leaves_to_postgresql_is_refused_or_answered_alike() {
     let database = database();
     let mut vm = Vm::<Postgres>::new();
@@ -963,6 +1141,25 @@ fn a_jsonb_group_key_groups_as_postgresql_groups() {
     assert_eq!(key("[1.0]"), key("[1]"));
     assert_ne!(key("1.0"), key("2"));
     assert_ne!(key("1"), key("[1]"));
+}
+
+#[test]
+fn an_array_column_reads_its_innermost_element_kind() {
+    let database = database();
+    let table = catalog::table_id::<Postgres, _>(&database, "t").expect("table t");
+    let column =
+        |name| catalog::column_id::<Postgres, _>(&database, table, name).expect("a column");
+    assert_eq!(
+        catalog::column_array_element_kind::<Postgres, _>(&database, table, column("a")),
+        catalog::column_scalar_kind::<Postgres, _>(&database, table, column("b")),
+    );
+    assert!(
+        catalog::column_array_element_kind::<Postgres, _>(&database, table, column("a")).is_some()
+    );
+    assert_eq!(
+        catalog::column_array_element_kind::<Postgres, _>(&database, table, column("b")),
+        None
+    );
 }
 
 #[test]
@@ -1025,13 +1222,14 @@ fn recorded_answers_are_postgresql_answers() {
         .join(", ");
     client
         .batch_execute(&format!(
-            "SET TimeZone = 'UTC'; CREATE TEMP TABLE t ({columns});"
+            "SET TimeZone = 'UTC'; CREATE TYPE pg_temp.{MOOD}; CREATE TEMP TABLE t ({columns});"
         ))
         .expect("the table is created");
     let wrong = CASES
         .iter()
         .chain(ROUTED)
         .chain(RAISING)
+        .chain(REFUSED)
         .filter_map(|case| {
             let mut transaction = client.transaction().expect("a transaction");
             let (names, texts): (Vec<_>, Vec<_>) = case
