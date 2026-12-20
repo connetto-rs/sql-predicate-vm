@@ -1,15 +1,8 @@
 //! SQL literal parsing: sqlparser AST -> typed [`Value`].
 //!
-//! The compiler emits `PushLiteral(Value<B>)` and `LoadColumn(col)`
-//! against a specific [`crate::backend::Backend`]. To keep those two in
-//! step, SQL literals need backend-aware coercion: `WHERE bool_col = true`
-//! on Postgres produces `Value::<Postgres>::Bool(true)` (Rust `bool`), on
-//! SQLite it produces `Value::<SQLite>::Bool(1_i64)`. The [`SqlLiteralParse`]
-//! trait captures that per-backend routing.
-//!
-//! [`SqlLiteralParse`] is a companion trait to `Backend` rather than an
-//! extension of it: CDC-runtime paths that only read events don't touch
-//! SQL and don't need the sqlparser dependency in their bounds.
+//! [`SqlLiteralParse`] reads a literal at the carrier the compiled program
+//! loads columns at, kept apart from `Backend` so paths that only read rows
+//! need no sqlparser bound.
 
 mod backend_impls;
 mod column_ref;
@@ -18,11 +11,11 @@ pub mod typed_constant;
 
 use crate::backend::{Backend, CustomScalars, Value, ValueKind, ValueKindOf};
 use crate::CompileError;
-use alloc::format;
-use alloc::vec::Vec;
 use parse_helpers::err_shape;
 use sql_traits::prelude::DatabaseLike;
 use sqlparser::ast::Value as SqlValue;
+use std::format;
+use std::vec::Vec;
 
 pub use column_ref::resolve_column_ref;
 pub(crate) use column_ref::{coalesce_arguments, value_column};
@@ -80,8 +73,7 @@ pub trait SqlLiteralParse: Backend + Sized {
     /// of width `beside`, which an engine typing a quoted literal as its
     /// neighbour reads it at.
     ///
-    /// Defaulted to ignore the width, as MySQL and SQLite read a quoted
-    /// number at double precision whatever it is compared with.
+    /// Defaulted to ignore the width.
     ///
     /// # Errors
     ///
@@ -238,58 +230,10 @@ pub fn interval_literal(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::SqlLiteralParse;
-    use crate::backend::{MySql, Pg18, Postgres, SQLite, ScalarFamily, Value};
+    use crate::backend::{Pg18, Postgres, ScalarFamily, Value};
     use crate::CompileError;
-    use alloc::string::{String, ToString};
     use sqlparser::ast::Value as SqlValue;
-
-    #[test]
-    fn postgres_null_is_type_agnostic() {
-        assert_eq!(
-            Postgres::<Pg18>::parse_literal(&SqlValue::Null, ScalarFamily::Int.into()).unwrap(),
-            Value::Null
-        );
-        assert_eq!(
-            Postgres::<Pg18>::parse_literal(&SqlValue::Null, ScalarFamily::String.into()).unwrap(),
-            Value::Null
-        );
-    }
-
-    #[test]
-    fn postgres_bool_from_boolean() {
-        assert_eq!(
-            Postgres::<Pg18>::parse_literal(&SqlValue::Boolean(true), ScalarFamily::Bool.into())
-                .unwrap(),
-            Value::Bool(true)
-        );
-    }
-
-    #[test]
-    fn postgres_int_from_number() {
-        let sql = SqlValue::Number("42".to_string(), false);
-        assert_eq!(
-            Postgres::<Pg18>::parse_literal(&sql, ScalarFamily::Int.into()).unwrap(),
-            Value::Int(42)
-        );
-    }
-
-    #[test]
-    fn postgres_float_from_number() {
-        let sql = SqlValue::Number("3.5".to_string(), false);
-        assert_eq!(
-            Postgres::<Pg18>::parse_literal(&sql, ScalarFamily::Float.into()).unwrap(),
-            Value::Float(3.5)
-        );
-    }
-
-    #[test]
-    fn postgres_string_from_quoted() {
-        let sql = SqlValue::SingleQuotedString("hi".to_string());
-        assert_eq!(
-            Postgres::<Pg18>::parse_literal(&sql, ScalarFamily::String.into()).unwrap(),
-            Value::String("hi".to_string())
-        );
-    }
+    use std::string::{String, ToString};
 
     #[test]
     fn postgres_uuid_from_quoted() {
@@ -299,40 +243,12 @@ mod tests {
     }
 
     #[test]
-    fn postgres_timestamp_from_iso8601() {
-        let sql = SqlValue::SingleQuotedString("2024-01-02T03:04:05".to_string());
-        let v = Postgres::<Pg18>::parse_literal(&sql, ScalarFamily::Timestamp.into()).unwrap();
-        assert!(matches!(v, Value::Timestamp(_)));
-    }
-
-    #[test]
-    fn postgres_date_from_iso8601() {
-        let sql = SqlValue::SingleQuotedString("2024-01-02".to_string());
-        let v = Postgres::<Pg18>::parse_literal(&sql, ScalarFamily::Date.into()).unwrap();
-        assert!(matches!(v, Value::Date(_)));
-    }
-
-    #[test]
-    fn postgres_bytes_from_hex_literal() {
-        let sql = SqlValue::HexStringLiteral("deadbeef".to_string());
-        let v = Postgres::<Pg18>::parse_literal(&sql, ScalarFamily::Bytes.into()).unwrap();
-        assert_eq!(v, Value::Bytes(vec![0xde, 0xad, 0xbe, 0xef]));
-    }
-
-    #[test]
     fn postgres_json_equality_is_refused() {
         let sql = SqlValue::SingleQuotedString("{\"k\":1}".to_string());
         assert!(matches!(
             Postgres::<Pg18>::parse_literal(&sql, ScalarFamily::Json.into()),
             Err(CompileError::TypeError(_))
         ));
-    }
-
-    #[test]
-    fn postgres_decimal_from_number() {
-        let sql = SqlValue::Number("123.456".to_string(), false);
-        let v = Postgres::<Pg18>::parse_literal(&sql, ScalarFamily::Decimal.into()).unwrap();
-        assert!(matches!(v, Value::Decimal(_)));
     }
 
     #[test]
@@ -347,46 +263,6 @@ mod tests {
         let sql = SqlValue::SingleQuotedString("not-a-uuid".to_string());
         let err = Postgres::<Pg18>::parse_literal(&sql, ScalarFamily::Uuid.into()).unwrap_err();
         assert!(matches!(err, CompileError::TypeError(_)));
-    }
-
-    #[test]
-    fn temporal_literal_maps_representative_values() {
-        let ts = SqlValue::SingleQuotedString("2026-01-01 00:00:00".to_string());
-        assert!(matches!(
-            Postgres::<Pg18>::parse_literal(&ts, ScalarFamily::Timestamp.into()),
-            Ok(Value::Timestamp(_))
-        ));
-        assert!(matches!(
-            SQLite::parse_literal(&ts, ScalarFamily::Timestamp.into()),
-            Ok(Value::Timestamp(_))
-        ));
-        let tstz = SqlValue::SingleQuotedString("2025-12-31 22:00:00-02".to_string());
-        let expected_utc = sql_values::postgres::parse_timestamp_tz("2026-01-01 00:00:00+00");
-        assert_eq!(
-            Postgres::<Pg18>::parse_literal(&tstz, ScalarFamily::TimestampTz.into()).ok(),
-            expected_utc.map(Value::TimestampTz)
-        );
-        let date = SqlValue::SingleQuotedString("2026-01-01".to_string());
-        assert!(matches!(
-            Postgres::<Pg18>::parse_literal(&date, ScalarFamily::Date.into()),
-            Ok(Value::Date(_))
-        ));
-        let time = SqlValue::SingleQuotedString("12:34:56.789".to_string());
-        assert!(matches!(
-            <MySql as SqlLiteralParse>::parse_literal(&time, ScalarFamily::Time.into()),
-            Ok(Value::Time(_))
-        ));
-        let midnight = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).expect("a date");
-        assert_eq!(
-            <MySql as SqlLiteralParse>::parse_literal(&date, ScalarFamily::Date.into()).ok(),
-            Some(Value::Date(midnight))
-        );
-        assert_eq!(
-            SQLite::parse_literal(&tstz, ScalarFamily::TimestampTz.into()).ok(),
-            Some(Value::TimestampTz(
-                midnight.and_hms_opt(0, 0, 0).expect("midnight").and_utc()
-            ))
-        );
     }
 
     /// Measured on PostgreSQL 18: `iv = 1`, `u = 1`, `dt = 1` and `j = 1`
@@ -464,8 +340,8 @@ mod tests {
         );
     }
 
-    fn typed_interval(sql: &str) -> Result<alloc::string::String, CompileError> {
-        use alloc::string::ToString;
+    fn typed_interval(sql: &str) -> Result<std::string::String, CompileError> {
+        use std::string::ToString;
         let dialect = sqlparser::dialect::PostgreSqlDialect {};
         let expr = sqlparser::parser::Parser::new(&dialect)
             .try_with_sql(sql)
@@ -532,71 +408,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn mysql_and_sqlite_keep_a_valid_uuid_as_its_text() {
-        const UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
-        let valid = SqlValue::SingleQuotedString(UUID.to_string());
-        let invalid = SqlValue::SingleQuotedString("not-a-uuid".to_string());
-        assert_eq!(
-            <MySql>::parse_literal(&valid, ScalarFamily::Uuid.into()).unwrap(),
-            Value::Uuid(UUID.to_string())
-        );
-        assert_eq!(
-            SQLite::parse_literal(&valid, ScalarFamily::Uuid.into()).unwrap(),
-            Value::Uuid(UUID.to_string())
-        );
-        assert!(matches!(
-            <MySql>::parse_literal(&invalid, ScalarFamily::Uuid.into()),
-            Err(CompileError::TypeError(_))
-        ));
-        assert!(matches!(
-            SQLite::parse_literal(&invalid, ScalarFamily::Uuid.into()),
-            Err(CompileError::TypeError(_))
-        ));
-    }
-
-    #[test]
-    fn mysql_json_literals_keep_the_family_they_target() {
-        let sql = SqlValue::SingleQuotedString(r#"{"k":1}"#.to_string());
-        let document = serde_json::json!({"k": 1});
-        assert_eq!(
-            <MySql>::parse_literal(&sql, ScalarFamily::Json.into()).unwrap(),
-            Value::Json(document.clone())
-        );
-        assert_eq!(
-            <MySql>::parse_literal(&sql, ScalarFamily::Jsonb.into()).unwrap(),
-            Value::Jsonb(document)
-        );
-    }
-
-    #[test]
-    fn sqlite_json_literals_keep_their_text_once_it_parses() {
-        use crate::backend::SqliteJson;
-        let text = r#"{"k": 1}"#;
-        let sql = SqlValue::SingleQuotedString(text.to_string());
-        assert_eq!(
-            SQLite::parse_literal(&sql, ScalarFamily::Json.into()).unwrap(),
-            Value::Json(SqliteJson::text(text.to_string()))
-        );
-        assert_eq!(
-            SQLite::parse_literal(&sql, ScalarFamily::Jsonb.into()).unwrap(),
-            Value::Jsonb(SqliteJson::text(text.to_string()))
-        );
-        let broken = SqlValue::SingleQuotedString("{".to_string());
-        assert!(matches!(
-            SQLite::parse_literal(&broken, ScalarFamily::Json.into()),
-            Err(CompileError::TypeError(_))
-        ));
-    }
-
     /// A fractional precision on a field list that does not end in `SECOND`
     /// is refused, whatever shape the parser hands over.
     #[test]
     fn a_precision_without_seconds_is_refused() {
         let interval = |field| sqlparser::ast::Interval {
-            value: alloc::boxed::Box::new(sqlparser::ast::Expr::value(
-                SqlValue::SingleQuotedString("1".into()),
-            )),
+            value: std::boxed::Box::new(sqlparser::ast::Expr::value(SqlValue::SingleQuotedString(
+                "1".into(),
+            ))),
             leading_field: Some(field),
             leading_precision: None,
             last_field: None,

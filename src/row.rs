@@ -2,7 +2,7 @@
 
 use crate::backend::{Backend, Value};
 use crate::ColumnId;
-use alloc::borrow::Cow;
+use std::borrow::Cow;
 
 /// One version of one row, read a cell at a time.
 ///

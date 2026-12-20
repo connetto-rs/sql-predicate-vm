@@ -3,13 +3,13 @@
 
 use crate::backend::{Backend, ColumnComparison, ColumnComparisonOf, ScalarKind, ScalarKindOf};
 use crate::{ColumnId, TableId};
-use alloc::string::String;
-use alloc::vec::Vec;
 use sql_traits::{
     prelude::{ColumnLike, DataTypeLike, DatabaseLike, EnumerationKind, TableLike},
     structs::TargetName,
     utils::scalar_family::scalar_family,
 };
+use std::string::String;
+use std::vec::Vec;
 
 /// Resolve a table name, written as SQL, to the compact [`TableId`].
 ///
@@ -29,7 +29,7 @@ use sql_traits::{
 /// is "which compact id, if any".
 #[must_use]
 pub fn table_id<B: Backend, DB: DatabaseLike>(database: &DB, table_name: &str) -> Option<TableId> {
-    table_id_for_name::<B, DB>(database, TargetName::parse(table_name).ok()?)
+    table_id_for_name::<B, _>(database, TargetName::parse(table_name).ok()?)
 }
 
 /// Resolve a name whose parts a caller already holds, quoting included.
@@ -61,11 +61,7 @@ pub fn table_id_for_name<B: Backend, DB: DatabaseLike>(
 /// through [`TableLike::column_id_by_name`]. Under PostgreSQL's rule a quoted
 /// lookup of an already folded spelling reaches a bare column, so `"id"` and
 /// `id` answer the same ordinal, while `"ID"` answers a separately declared
-/// quoted column. MySQL and SQLite fold whatever quoting was written, so
-/// there `"ID"` reaches `id` too, matching what those engines answer. A
-/// folded lookup can never reach two columns: the catalog declares columns
-/// under the same comparison the engine compares by, so one that folds
-/// cannot hold two names a folded lookup cannot tell apart.
+/// quoted column.
 ///
 /// Returns `None` when the table is unknown, the column is not present, or
 /// the column's ordinal exceeds `u16::MAX`, which is 65536 columns in one
@@ -99,9 +95,7 @@ pub fn column_id<B: Backend, DB: DatabaseLike>(
 /// The quoting means what the engine says it means, through
 /// [`Backend::COLUMN_NAME_CASE`].
 /// PostgreSQL keeps a delimited identifier as written, so `"Owner"` and
-/// `owner` are two columns. MySQL and SQLite fold it, so a written
-/// `"Owner"` reaches a column declared `Owner`, and refusing there would
-/// refuse a filter the engine answers.
+/// `owner` are two columns.
 ///
 /// **Complexity**: O(n) per call where `n = table.number_of_columns()`, the
 /// same walk [`column_id`] performs.
@@ -143,7 +137,7 @@ pub fn column_scalar_kind<B: Backend, DB: DatabaseLike>(
     let column = table
         .column_by_id(usize::from(column_id), database)
         .ok()??;
-    classify_data_type::<B, DB>(database, column.data_type(database))
+    classify_data_type::<B, _>(database, column.data_type(database))
 }
 
 /// Resolve an array column's declared element type into its runtime
@@ -164,7 +158,7 @@ pub fn column_array_element_kind<B: Backend, DB: DatabaseLike>(
         .column_by_id(usize::from(column_id), database)
         .ok()??;
     let element = column.data_type(database).array_element(database)?;
-    classify_data_type::<B, DB>(database, element)
+    classify_data_type::<B, _>(database, element)
 }
 
 /// Returns the scalar and comparison facts for one group-key column.
@@ -180,7 +174,7 @@ pub fn column_comparison<B: Backend, DB: DatabaseLike>(
         .column_by_id(usize::from(column_id), database)
         .ok()??;
     let data_type = column.data_type(database);
-    let kind = classify_data_type::<B, DB>(database, data_type)?;
+    let kind = classify_data_type::<B, _>(database, data_type)?;
     let labels = (kind == ScalarKind::Builtin(crate::backend::DeclaredType::Enum))
         .then(|| enumerated_labels(database, data_type))
         .flatten();
@@ -193,17 +187,15 @@ pub fn column_comparison<B: Backend, DB: DatabaseLike>(
     })
 }
 
-/// Classify `data_type` into its runtime [`ScalarKind`]: an enumerated type
-/// where the backend has them, otherwise by name through
-/// [`classify_scalar_kind`].
+/// Classify `data_type` into its runtime [`ScalarKind`]: an enumerated type,
+/// otherwise by name through [`classify_scalar_kind`].
 fn classify_data_type<B: Backend, DB: DatabaseLike>(
     database: &DB,
     data_type: &DB::DataType,
 ) -> Option<ScalarKindOf<B>> {
-    if B::HAS_ENUM_TYPES
-        && data_type
-            .enumeration(database)
-            .is_some_and(|enumeration| enumeration.kind() == EnumerationKind::Enum)
+    if data_type
+        .enumeration(database)
+        .is_some_and(|enumeration| enumeration.kind() == EnumerationKind::Enum)
     {
         return Some(ScalarKind::Builtin(crate::backend::DeclaredType::Enum));
     }
@@ -229,12 +221,8 @@ fn enumerated_labels<DB: DatabaseLike>(
 /// Builtins first, then the backend's custom fallback. The type-only core
 /// of [`column_scalar_kind`], for callers that already hold the column.
 pub fn classify_scalar_kind<B: Backend>(declared_type: &str) -> Option<ScalarKindOf<B>> {
-    if let Some(family) = scalar_family(declared_type)
-        .filter(|family| *family != crate::backend::ScalarFamily::Interval || B::HAS_INTERVAL)
-    {
-        // The family is upstream's coarse answer; the refinements the
-        // declaration fixes are the backend's, because the spellings differ
-        // per engine.
+    if let Some(family) = scalar_family(declared_type) {
+        // The family is upstream's coarse answer, refined by the backend.
         return Some(ScalarKind::Builtin(B::refine_declared_type(
             family,
             declared_type,

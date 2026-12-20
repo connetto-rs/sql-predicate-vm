@@ -16,7 +16,7 @@ use sqlparser::parser::Parser;
 const MOOD: &str = "mood AS ENUM ('sad', 'ok', 'happy')";
 
 /// The columns of table `t`, in declaration order.
-const COLUMNS: [(&str, &str); 22] = [
+const COLUMNS: [(&str, &str); 24] = [
     ("i", "integer"),
     ("b", "bigint"),
     ("sm", "smallint"),
@@ -36,6 +36,8 @@ const COLUMNS: [(&str, &str); 22] = [
     ("u", "uuid"),
     ("by", "bytea"),
     ("j", "jsonb"),
+    ("m", "numeric"),
+    ("later", "timestamp"),
     ("p", "point"),
     ("e", "mood"),
     ("a", "bigint[][]"),
@@ -534,6 +536,68 @@ const CASES: &[Case] = &[
         &[("dt", "5874897-01-01")],
         Raises("22008"),
     ),
+    // Numerics.
+    case("n + m = 3.5", &[("n", "1.25"), ("m", "2.25")], True),
+    case("n - m = -1", &[("n", "1.25"), ("m", "2.25")], True),
+    case("n * m = 2.8125", &[("n", "1.25"), ("m", "2.25")], True),
+    case(
+        "n / m = 0.55555555555555555556",
+        &[("n", "1.25"), ("m", "2.25")],
+        True,
+    ),
+    case("n / m > 0", &[("n", "1.25"), ("m", "0")], Raises("22012")),
+    case(
+        "n * m > 0",
+        &[("n", "1e100000"), ("m", "1e100000")],
+        Raises("22003"),
+    ),
+    case(
+        "n / m > 0",
+        &[("n", "9e131071"), ("m", "0.1")],
+        Raises("22003"),
+    ),
+    case("i < n", &[("n", "1.5"), ("i", "1")], True),
+    case("n > i", &[("n", "1.5"), ("i", "1")], True),
+    case("i + 1 = m", &[("m", "2.0"), ("i", "1")], True),
+    case("d < n", &[("n", "1.5"), ("d", "1")], True),
+    case("n > d", &[("n", "1.5"), ("d", "1")], True),
+    case("d < n", &[("n", "1e400"), ("d", "1")], Raises("22003")),
+    case(
+        "ts + INTERVAL '1 hour' * n = later",
+        &[
+            ("n", "1.5"),
+            ("ts", "2026-01-01 00:00:00"),
+            ("later", "2026-01-01 01:30:00"),
+        ],
+        True,
+    ),
+    // Timestamps at the ends of the range.
+    case(
+        "ts - INTERVAL '1 day' < later",
+        &[
+            ("ts", "4714-11-24 00:00:00 BC"),
+            ("later", "294000-01-01 00:00:00"),
+        ],
+        Raises("22008"),
+    ),
+    case(
+        "later - ts > INTERVAL '1 day'",
+        &[
+            ("ts", "4714-11-24 00:00:00 BC"),
+            ("later", "294000-01-01 00:00:00"),
+        ],
+        Raises("22008"),
+    ),
+    case(
+        "ts + INTERVAL '1000 years' > ts",
+        &[("ts", "262000-01-01 00:00:00"), ("later", "infinity")],
+        True,
+    ),
+    case(
+        "later + INTERVAL '1 day' > ts",
+        &[("ts", "262000-01-01 00:00:00"), ("later", "infinity")],
+        True,
+    ),
     // Enumerated labels, ordered as the type declares them.
     case("e = 'ok'", &[("e", "ok")], True),
     case("e = 'ok'", &[], Null),
@@ -806,7 +870,7 @@ fn compiled(
         .try_with_sql(condition)
         .and_then(|mut parser| parser.parse_expr())
         .expect("the condition parses");
-    compile::<Postgres, _>(&expression, table, database, &PostgreSqlDialect {}, None)
+    compile::<Postgres, _>(&expression, table, database, &PostgreSqlDialect {})
 }
 
 fn row(case: &Case, database: &ParserDB) -> Vec<Value<Postgres>> {

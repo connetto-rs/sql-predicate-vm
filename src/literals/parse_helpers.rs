@@ -2,9 +2,9 @@
 
 use crate::backend::{NoCustom, ScalarFamily, ValueKind};
 use crate::CompileError;
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 use sqlparser::ast::Value as SqlValue;
+use std::string::String;
+use std::vec::Vec;
 
 pub(super) fn err_shape<C: core::fmt::Debug + Copy>(
     sql: &SqlValue,
@@ -109,50 +109,6 @@ pub fn hex_upper(bytes: &[u8]) -> String {
         out.push(char::from(HEX[usize::from(b & 0x0f)]));
     }
     out
-}
-
-pub(super) fn parse_uuid_as_string(s: &str, sql: &SqlValue) -> Result<String, CompileError> {
-    // Validate the shape before storing as a string so downstream matches
-    // do not silently paper over a malformed UUID literal.
-    uuid::Uuid::parse_str(s).map_err(|e| err_parse(sql, ScalarFamily::Uuid, e))?;
-    Ok(s.to_string())
-}
-
-pub(super) fn parse_timestamp_literal(
-    s: &str,
-    sql: &SqlValue,
-) -> Result<chrono::NaiveDateTime, CompileError> {
-    crate::backend::chrono_bridge::parse_timestamp(s)
-        .ok_or_else(|| err_parse(sql, ScalarFamily::Timestamp, "not a timestamp"))
-}
-
-pub(super) fn parse_timestamp_tz_literal(
-    s: &str,
-    sql: &SqlValue,
-) -> Result<chrono::DateTime<chrono::Utc>, CompileError> {
-    crate::backend::chrono_bridge::parse_timestamp_tz(s).ok_or_else(|| {
-        err_parse(
-            sql,
-            ScalarFamily::TimestampTz,
-            "not a timestamp with time zone",
-        )
-    })
-}
-
-pub(super) fn parse_date_literal(
-    s: &str,
-    sql: &SqlValue,
-) -> Result<chrono::NaiveDate, CompileError> {
-    crate::backend::chrono_bridge::parse_date(s)
-        .ok_or_else(|| err_parse(sql, ScalarFamily::Date, "not a date"))
-}
-
-pub(super) fn parse_time_literal(
-    s: &str,
-    sql: &SqlValue,
-) -> Result<chrono::NaiveTime, CompileError> {
-    crate::backend::chrono_bridge::parse_time(s)
-        .ok_or_else(|| err_parse(sql, ScalarFamily::Time, "not a time"))
 }
 
 pub(super) fn parse_interval_literal(

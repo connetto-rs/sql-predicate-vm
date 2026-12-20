@@ -1,8 +1,4 @@
 #![doc = include_str!("../README.md")]
-#![no_std]
-
-#[macro_use]
-extern crate alloc;
 
 pub mod backend;
 pub mod bytecode;
@@ -10,6 +6,8 @@ pub mod catalog;
 pub mod compile;
 pub mod literals;
 mod row;
+#[cfg(test)]
+mod testdb;
 mod tristate;
 pub mod value_cmp;
 pub mod vm;

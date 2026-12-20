@@ -12,9 +12,9 @@ use crate::backend::{Backend, Interval, ScalarFamily};
 use crate::compile::shape;
 use crate::literals::{interval_literal, resolve_column_ref, value_column};
 use crate::{CompileError, TableId};
-use alloc::string::ToString;
 use sql_traits::prelude::DatabaseLike;
 use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value as SqlValue, ValueWithSpan};
+use std::string::ToString;
 
 /// The kinds one temporal operation reads and answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,8 +65,8 @@ fn operand<B: Backend, DB: DatabaseLike>(
     if depth >= shape::MAX_EXPR_DEPTH {
         return Operand::Other;
     }
-    if let Some(column) = resolve_column_ref::<B, DB>(value_column(expr), table_id, database) {
-        return match crate::catalog::column_scalar_kind::<B, DB>(database, table_id, column)
+    if let Some(column) = resolve_column_ref::<B, _>(value_column(expr), table_id, database) {
+        return match crate::catalog::column_scalar_kind::<B, _>(database, table_id, column)
             .and_then(|kind| kind.family())
         {
             Some(kind) if is_temporal(kind) => Operand::Temporal {
@@ -93,14 +93,14 @@ fn operand<B: Backend, DB: DatabaseLike>(
             SqlValue::Null => Operand::Unknown(None),
             _ => Operand::Other,
         },
-        Expr::Nested(inner) => operand::<B, DB>(inner, table_id, database, depth + 1),
+        Expr::Nested(inner) => operand::<B, _>(inner, table_id, database, depth + 1),
         // Only an interval and a number have a sign to flip, and PostgreSQL
         // has no unary `+ interval` operator, so a plus over an interval is
         // `Other` below.
         Expr::UnaryOp {
             op: sign @ (UnaryOperator::Plus | UnaryOperator::Minus),
             expr: inner,
-        } => match operand::<B, DB>(inner, table_id, database, depth + 1) {
+        } => match operand::<B, _>(inner, table_id, database, depth + 1) {
             Operand::Temporal {
                 kind: ScalarFamily::Interval,
                 literal,
@@ -114,12 +114,12 @@ fn operand<B: Backend, DB: DatabaseLike>(
             _ => Operand::Other,
         },
         Expr::BinaryOp { left, op, right } => {
-            match plan::<B, DB>(op, left, right, table_id, database, depth + 1) {
+            match plan::<B, _>(op, left, right, table_id, database, depth + 1) {
                 Ok(Some(plan)) => Operand::Temporal {
                     kind: plan.result,
                     literal: None,
                 },
-                Ok(None) => numeric_operation::<B, DB>(left, right, table_id, database, depth),
+                Ok(None) => numeric_operation::<B, _>(left, right, table_id, database, depth),
                 Err(_) => Operand::Other,
             }
         }
@@ -136,8 +136,8 @@ fn numeric_operation<B: Backend, DB: DatabaseLike>(
     depth: usize,
 ) -> Operand {
     match (
-        operand::<B, DB>(left, table_id, database, depth + 1),
-        operand::<B, DB>(right, table_id, database, depth + 1),
+        operand::<B, _>(left, table_id, database, depth + 1),
+        operand::<B, _>(right, table_id, database, depth + 1),
     ) {
         (Operand::Number(kind), Operand::Number(_) | Operand::Unknown(None))
         | (Operand::Unknown(None), Operand::Number(kind)) => Operand::Number(kind),
@@ -173,26 +173,22 @@ pub(super) fn plan<B: Backend, DB: DatabaseLike>(
         return Ok(None);
     }
     let (left, right) = (
-        operand::<B, DB>(left, table_id, database, depth),
-        operand::<B, DB>(right, table_id, database, depth),
+        operand::<B, _>(left, table_id, database, depth),
+        operand::<B, _>(right, table_id, database, depth),
     );
     if left.kind().is_none() && right.kind().is_none() {
         return Ok(None);
     }
-    let resolved = if B::HAS_INTERVAL {
-        match op {
-            BinaryOperator::Plus => {
-                sum(left, right).or_else(|| sum(right, left).map(TemporalPlan::swapped))
-            }
-            BinaryOperator::Minus => difference(left, right),
-            BinaryOperator::Multiply => {
-                scaled(left, right).or_else(|| scaled(right, left).map(TemporalPlan::swapped))
-            }
-            BinaryOperator::Divide => scaled(left, right),
-            _ => None,
+    let resolved = match op {
+        BinaryOperator::Plus => {
+            sum(left, right).or_else(|| sum(right, left).map(TemporalPlan::swapped))
         }
-    } else {
-        None
+        BinaryOperator::Minus => difference(left, right),
+        BinaryOperator::Multiply => {
+            scaled(left, right).or_else(|| scaled(right, left).map(TemporalPlan::swapped))
+        }
+        BinaryOperator::Divide => scaled(left, right),
+        _ => None,
     };
     resolved.map(Some).ok_or_else(|| {
         CompileError::UnsupportedSql(
@@ -325,14 +321,13 @@ pub(super) fn is_interval<B: Backend, DB: DatabaseLike>(
     database: &DB,
     depth: usize,
 ) -> bool {
-    B::HAS_INTERVAL
-        && matches!(
-            operand::<B, DB>(expr, table_id, database, depth),
-            Operand::Temporal {
-                kind: ScalarFamily::Interval,
-                ..
-            }
-        )
+    matches!(
+        operand::<B, _>(expr, table_id, database, depth),
+        Operand::Temporal {
+            kind: ScalarFamily::Interval,
+            ..
+        }
+    )
 }
 
 #[cfg(test)]
@@ -344,16 +339,14 @@ mod tests {
     use crate::backend::Postgres;
     use crate::catalog;
     use crate::compile::shape;
-    use alloc::boxed::Box;
-    use sql_traits::structs::ParserDB;
     use sqlparser::ast::{Expr, Interval as SqlInterval, Value as SqlValue};
+    use std::boxed::Box;
 
     /// An interval literal wrapped in `nestings` layers of parentheses.
     fn nested_interval(nestings: usize) -> Expr {
         let mut expr = Expr::Interval(SqlInterval {
             value: Box::new(Expr::Value(
-                SqlValue::SingleQuotedString(alloc::string::String::from("1 day"))
-                    .with_empty_span(),
+                SqlValue::SingleQuotedString(std::string::String::from("1 day")).with_empty_span(),
             )),
             leading_field: None,
             leading_precision: None,
@@ -368,11 +361,7 @@ mod tests {
 
     #[test]
     fn a_nested_interval_deeper_than_the_parser_ceiling_is_not_temporal() {
-        let database = ParserDB::parse(
-            &sqlparser::dialect::PostgreSqlDialect {},
-            "CREATE TABLE t (id INT)",
-        )
-        .expect("the catalog parses");
+        let database = crate::testdb::database("CREATE TABLE t (id INT)");
         let table =
             catalog::table_id::<Postgres, _>(&database, "t").expect("the catalog names the table");
 

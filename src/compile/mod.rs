@@ -8,16 +8,16 @@ mod expression;
 pub mod shape;
 mod temporal_arithmetic;
 
-use crate::backend::{Backend, DivisionPrecisionIncrement, ScalarFamily};
+use crate::backend::{Backend, ScalarFamily};
 use crate::bytecode::ComparisonRef;
 use crate::literals::SqlLiteralParse;
 use crate::{BytecodeProgram, ColumnId, Instruction, TableId};
-use alloc::format;
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 use sql_traits::prelude::DatabaseLike;
 use sqlparser::ast::Expr;
 use sqlparser_canonicalize::{CanonicalizeError, Canonicalizer};
+use std::format;
+use std::string::{String, ToString};
+use std::vec::Vec;
 
 /// Why a condition does not compile.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -99,13 +99,6 @@ pub enum NotServed {
         /// database default and for rules the catalog cannot name.
         collation: Option<String>,
     },
-    /// `/` on this engine answers a decimal whose scale depends on a
-    /// session setting the compiler was not given.
-    #[error(
-        "division on this engine needs its declared div_precision_increment, which this engine \
-         was not given: pass it through with_division_precision_increment"
-    )]
-    DivisionPrecisionNotDeclared,
     /// The comparison names two columns of different kinds and this
     /// backend has no widening for the pair.
     #[error("columns {left} and {right} have kinds {left_kind:?} and {right_kind:?}, which are not compared in process")]
@@ -165,7 +158,7 @@ impl CompiledTerm {
 /// the condition wrote them.
 #[must_use]
 pub fn term_columns(terms: &[CompiledTerm]) -> Vec<Vec<ColumnId>> {
-    let mut columns = alloc::vec![Vec::new(); terms.len()];
+    let mut columns = std::vec![Vec::new(); terms.len()];
     for term in terms {
         if let Some(slot) = columns.get_mut(usize::from(term.slot)) {
             slot.clone_from(&term.columns);
@@ -184,31 +177,21 @@ pub struct Compiled<B: Backend> {
 
 /// Compile `condition`, read against the table `table_id` of `database`.
 ///
-/// `increment` is MySQL's `div_precision_increment`, which only an engine
-/// whose `/` answers a decimal reads.
-///
 /// # Errors
 ///
 /// [`CompileError`] naming why the VM does not cover the condition.
-pub fn compile<B, DB>(
+pub fn compile<B, DB: DatabaseLike>(
     condition: &Expr,
     table_id: TableId,
     database: &DB,
     dialect: &B::Dialect,
-    increment: Option<DivisionPrecisionIncrement>,
 ) -> Result<Compiled<B>, CompileError>
 where
     B: Backend + SqlLiteralParse,
-    DB: DatabaseLike,
 {
     let canonicalizer = Canonicalizer::new(dialect);
-    let (program, terms) = expression::compile_expression::<B, DB>(
-        condition,
-        table_id,
-        database,
-        &canonicalizer,
-        increment,
-    )?;
+    let (program, terms) =
+        expression::compile_expression::<B, _>(condition, table_id, database, &canonicalizer)?;
     Ok(Compiled { program, terms })
 }
 
@@ -218,7 +201,7 @@ where
 ///
 /// [`CompileError::TypeError`] when the backend cannot spell `true`.
 pub fn always_true<B: Backend + SqlLiteralParse>() -> Result<BytecodeProgram<B>, CompileError> {
-    let mut instructions = alloc::vec![Instruction::PushLiteral(B::parse_literal(
+    let mut instructions = std::vec![Instruction::PushLiteral(B::parse_literal(
         &sqlparser::ast::Value::Boolean(true),
         ScalarFamily::Bool.into(),
     )?)];
@@ -244,28 +227,15 @@ struct Compiling<B: Backend> {
     /// Comparison facts interned as they are needed, addressed by
     /// [`crate::bytecode::ComparisonRef`] index.
     comparisons: Vec<crate::backend::ColumnComparisonOf<B>>,
-    /// MySQL's `div_precision_increment` as the deployment declared it, or
-    /// `None` when it did not. Only an engine whose `/` answers a decimal
-    /// reads it, and that engine refuses the operator without it.
-    increment: Option<crate::backend::DivisionPrecisionIncrement>,
 }
 
 impl<B: Backend> Compiling<B> {
-    const fn new(increment: Option<crate::backend::DivisionPrecisionIncrement>) -> Self {
+    const fn new() -> Self {
         Self {
             out: Vec::new(),
             terms: Vec::new(),
             comparisons: Vec::new(),
-            increment,
         }
-    }
-
-    /// The [`Quotient`](crate::bytecode::Quotient) a `/` compiles
-    /// to under this backend, or the refusal when its rule needs a setting
-    /// this engine was not given.
-    fn quotient(&self) -> Result<crate::bytecode::Quotient, CompileError> {
-        crate::bytecode::Quotient::resolve::<B>(self.increment)
-            .map_err(CompileError::NotServedInProcess)
     }
 
     /// The slot for `expr`, assigning the next one if this term is new.
@@ -308,12 +278,12 @@ impl<B: Backend> Compiling<B> {
         table_id: TableId,
         database: &DB,
     ) -> Option<u16> {
-        let column = crate::literals::resolve_column_ref::<B, DB>(
+        let column = crate::literals::resolve_column_ref::<B, _>(
             crate::literals::value_column(expr),
             table_id,
             database,
         )?;
-        let facts = crate::catalog::column_comparison::<B, DB>(database, table_id, column)?;
+        let facts = crate::catalog::column_comparison::<B, _>(database, table_id, column)?;
         if let Some(slot) = self.comparisons.iter().position(|held| *held == facts) {
             return u16::try_from(slot).ok();
         }
@@ -348,17 +318,17 @@ impl<B: Backend> Compiling<B> {
         use crate::backend::TextOperation;
 
         let mut text_column = None;
-        let mut columns = alloc::vec::Vec::with_capacity(2);
-        let mut kinds = alloc::vec::Vec::with_capacity(2);
+        let mut columns = std::vec::Vec::with_capacity(2);
+        let mut kinds = std::vec::Vec::with_capacity(2);
         for side in [left, right] {
-            let Some(column) = crate::literals::resolve_column_ref::<B, DB>(
+            let Some(column) = crate::literals::resolve_column_ref::<B, _>(
                 crate::literals::value_column(side),
                 table_id,
                 database,
             ) else {
                 // Arithmetic over a column carries that column's kind.
                 if let Some(kind) =
-                    expression::nested_column_scalar_of::<B, DB>(side, table_id, database, 0)
+                    expression::nested_column_scalar_of::<B, _>(side, table_id, database, 0)
                         .and_then(|kind| kind.family())
                 {
                     kinds.push(kind);
@@ -401,8 +371,7 @@ impl<B: Backend> Compiling<B> {
             }
         }
 
-        // The same rule when a side is arithmetic over a column. SQLite gives
-        // such a side no affinity, so against a text column it compares text.
+        // The same rule when a side is arithmetic over a column.
         if let [left_kind, right_kind] = kinds[..] {
             if left_kind != right_kind && B::numeric_widening(left_kind, right_kind).is_none() {
                 return Err(CompileError::UnsupportedSql(format!(
@@ -452,7 +421,7 @@ impl<B: Backend> Compiling<B> {
                     .and_then(|slot| self.comparisons.get(usize::from(slot)))
                     .and_then(|facts| match &facts.collation {
                         crate::backend::ColumnCollation::Named(collation) => {
-                            Some(alloc::string::String::from(collation.name().name()))
+                            Some(std::string::String::from(collation.name().name()))
                         }
                         crate::backend::ColumnCollation::DatabaseDefault
                         | crate::backend::ColumnCollation::Unknown
@@ -491,7 +460,7 @@ impl<B: Backend> Compiling<B> {
         column: ColumnId,
     ) -> Option<crate::backend::ScalarFamily> {
         crate::catalog::column_scalar_family(database, table_id, column).or_else(|| {
-            crate::catalog::column_scalar_kind::<B, DB>(database, table_id, column)
+            crate::catalog::column_scalar_kind::<B, _>(database, table_id, column)
                 .and_then(|kind| kind.declared_type())
                 .filter(|declared| *declared == crate::backend::DeclaredType::Enum)
                 .map(crate::backend::DeclaredType::family)
@@ -502,7 +471,7 @@ impl<B: Backend> Compiling<B> {
     /// enumerated type's `labels`, a statement the engine answers with
     /// `invalid input value for enum`.
     fn check_labels<'side>(
-        labels: Option<&[alloc::string::String]>,
+        labels: Option<&[std::string::String]>,
         sides: impl IntoIterator<Item = &'side Expr>,
     ) -> Result<(), CompileError> {
         let Some(labels) = labels else {
@@ -553,7 +522,7 @@ impl<B: Backend> Compiling<B> {
             kind: crate::backend::ScalarKind::Builtin(crate::backend::DeclaredType::Text(
                 crate::backend::TextWidth::Varying,
             )),
-            declared_type: alloc::string::String::from("text"),
+            declared_type: std::string::String::from("text"),
             collation: crate::backend::ColumnCollation::DatabaseDefault,
             labels: None,
         };

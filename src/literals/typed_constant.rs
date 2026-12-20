@@ -8,10 +8,8 @@
 use crate::backend::{PgVersion, Postgres, ScalarFamily, Value};
 use crate::compile::shape::{plain_call_arguments, MAX_EXPR_DEPTH};
 use crate::CompileError;
-use alloc::format;
-use alloc::string::ToString;
-use alloc::vec::Vec;
-use sql_traits::prelude::{DatabaseLike, IdentifierCase};
+use sql_traits::prelude::DatabaseLike;
+use sql_traits::prelude::IdentifierCase;
 use sql_traits::structs::{CatalogType, ExpressionScope, SemanticProofs};
 use sql_values::postgres::{BuiltinType, PgValue};
 use sqlparser::ast::{
@@ -19,6 +17,9 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser_expr_eval::{evaluate, Evaluation, Guarantees, Type};
+use std::format;
+use std::string::ToString;
+use std::vec::Vec;
 
 /// Whether `expr` reads no column and holds a cast, a typed literal, a call
 /// or an array constructor.
@@ -249,13 +250,11 @@ pub(super) fn postgres_elements<V: PgVersion + 'static, DB: DatabaseLike>(
 
 #[cfg(test)]
 mod tests {
-    use crate::backend::{Postgres, SQLite, ScalarDecimal, Value};
-    use crate::literals::SqlLiteralParse;
+    use crate::backend::{Postgres, ScalarDecimal, Value};
     use crate::{CompileError, Tri, Vm};
-    use alloc::string::String;
-    use sql_traits::structs::ParserDB;
-    use sqlparser::dialect::{PostgreSqlDialect, SQLiteDialect};
+    use sqlparser::dialect::PostgreSqlDialect;
     use sqlstate::pg;
+    use std::string::String;
 
     const DDL: &str = "CREATE TYPE mood AS ENUM ('happy', 'sad');
         CREATE TABLE t (
@@ -267,14 +266,14 @@ mod tests {
 
     /// Compile `condition` over `t` of `ddl` for PostgreSQL.
     fn compile_over(ddl: &str, condition: &str) -> Result<crate::Compiled<Postgres>, CompileError> {
-        let database = ParserDB::parse(&PostgreSqlDialect {}, ddl).expect("the DDL parses");
+        let database = crate::testdb::database(ddl);
         let table =
             crate::catalog::table_id::<Postgres, _>(&database, "t").expect("t is cataloged");
         let condition = sqlparser::parser::Parser::new(&PostgreSqlDialect {})
             .try_with_sql(condition)
             .and_then(|mut parser| parser.parse_expr())
             .expect("the condition parses");
-        crate::compile::<Postgres, _>(&condition, table, &database, &PostgreSqlDialect {}, None)
+        crate::compile::<Postgres, _>(&condition, table, &database, &PostgreSqlDialect {})
     }
 
     /// Compile `condition` over `t` for PostgreSQL.
@@ -592,7 +591,7 @@ mod tests {
                     "qty = ANY(string_to_array(current_setting('app.s{setting}'), ',')::integer[])"
                 )
             })
-            .collect::<alloc::vec::Vec<_>>()
+            .collect::<std::vec::Vec<_>>()
             .join(" OR ");
         assert!(matches!(
             compile(&condition),
@@ -610,45 +609,8 @@ mod tests {
             .expect("the constant parses");
         assert!(super::is_typed_constant(&nested));
         for _ in 0..=super::MAX_EXPR_DEPTH {
-            nested = sqlparser::ast::Expr::Nested(alloc::boxed::Box::new(nested));
+            nested = sqlparser::ast::Expr::Nested(std::boxed::Box::new(nested));
         }
         assert!(!super::is_typed_constant(&nested));
-    }
-
-    #[test]
-    fn a_backend_that_does_not_fold_typed_constants_refuses_them() {
-        let database = ParserDB::parse(
-            &SQLiteDialect {},
-            "CREATE TABLE t (id INT PRIMARY KEY, owner TEXT)",
-        )
-        .expect("the DDL parses");
-        let table = crate::catalog::table_id::<SQLite, _>(&database, "t").expect("t is cataloged");
-        let condition = sqlparser::parser::Parser::new(&SQLiteDialect {})
-            .try_with_sql("owner = CAST('alice' AS TEXT)")
-            .and_then(|mut parser| parser.parse_expr())
-            .expect("the condition parses");
-        assert!(matches!(
-            crate::compile::<SQLite, _>(&condition, table, &database, &SQLiteDialect {}, None),
-            Err(CompileError::UnsupportedSql(_))
-        ));
-        let sqlparser::ast::Expr::BinaryOp { right: cast, .. } = &condition else {
-            panic!("the condition is a comparison");
-        };
-        assert!(matches!(
-            SQLite::typed_constant(cast, &database),
-            Err(CompileError::UnsupportedSql(_))
-        ));
-        assert!(matches!(
-            SQLite::constant_elements(cast, &database),
-            Err(CompileError::UnsupportedSql(_))
-        ));
-        let caller = sqlparser::parser::Parser::new(&SQLiteDialect {})
-            .try_with_sql("owner = app_user()")
-            .and_then(|mut parser| parser.parse_expr())
-            .expect("the condition parses");
-        let compiled =
-            crate::compile::<SQLite, _>(&caller, table, &database, &SQLiteDialect {}, None)
-                .expect("a comparison to the caller compiles");
-        assert_eq!(compiled.terms.len(), 1);
     }
 }

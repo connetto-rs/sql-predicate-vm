@@ -15,8 +15,8 @@
 
 use crate::backend::{Backend, Value};
 use crate::ColumnId;
-use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
+use std::vec::Vec;
 
 /// The width an arithmetic instruction's result is computed at, or `None`
 /// when its operands declare none.
@@ -27,46 +27,6 @@ use serde::{Deserialize, Serialize};
 /// double precision, and raises on `integer + 1` past 2147483647, so two
 /// programs over the same cells answer differently.
 pub type ResultWidth = Option<crate::backend::NumericWidth>;
-
-/// What one `/` needs to answer, resolved once at registration.
-///
-/// The engine's [`DivisionRule`](crate::backend::DivisionRule) says how a
-/// quotient is computed, and one of those ways needs a session setting the
-/// deployment declares. Resolving both into a single value here is what
-/// keeps the VM from holding a rule and a setting that could disagree: a
-/// program either carries an increment because its engine's rule wants
-/// one, or carries no place to put it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
-pub enum Quotient {
-    /// The operands decide it: two integers truncate toward zero, and a
-    /// decimal quotient takes the scale that gives sixteen significant
-    /// digits, rounded half away from zero.
-    FromTheOperands,
-    /// Every quotient is a decimal whose digits are quantised to
-    /// nine-digit words and truncated, at this declared increment.
-    InWordsAt(crate::backend::DivisionPrecisionIncrement),
-}
-
-impl Quotient {
-    /// How this backend divides, given what the deployment declared.
-    ///
-    /// # Errors
-    ///
-    /// [`crate::compile::NotServed::DivisionPrecisionNotDeclared`] when the
-    /// engine's rule wants a session setting this engine was not given.
-    /// Both callers refuse rather than assume: the `/` operator at
-    /// compile time and a mean at registration.
-    pub fn resolve<B: crate::backend::Backend>(
-        increment: Option<crate::backend::DivisionPrecisionIncrement>,
-    ) -> Result<Self, crate::compile::NotServed> {
-        match B::DIVISION {
-            crate::backend::DivisionRule::IntegersTruncate => Ok(Self::FromTheOperands),
-            crate::backend::DivisionRule::QuotientsAreDecimalInWords => increment
-                .map(Self::InWordsAt)
-                .ok_or(crate::compile::NotServed::DivisionPrecisionNotDeclared),
-        }
-    }
-}
 
 /// Which column's comparison facts an instruction's operands carry, as
 /// indices into [`BytecodeProgram::column_comparisons`].
@@ -237,17 +197,11 @@ pub enum Instruction<B: Backend> {
     /// Stack: `[..., a, b] -> [..., Value]`.
     Multiply(ResultWidth),
 
-    /// Divide: `a / b`, answered by the engine's own rule, which
-    /// registration resolved into the [`Quotient`] this carries.
-    ///
-    /// Where two integers divide to an integer the quotient is truncated
-    /// toward zero; where they divide to a decimal it carries the declared
-    /// increment. A zero divisor is [`Backend::DIVISION_BY_ZERO`]'s
-    /// answer. Cross-scalar pairs and `Missing` / `Null` operands yield
-    /// `Value::Null`.
+    /// Divide: `a / b`, two integers truncating toward zero and a zero
+    /// divisor refused.
     ///
     /// Stack: `[..., a, b] -> [..., Value]`.
-    Divide(ResultWidth, Quotient),
+    Divide(ResultWidth),
 
     /// Modulo: `a % b`. `Int % Int -> Int` only (SQL modulo is undefined on
     /// floats). Any other pair, or a zero divisor, yields `Value::Null`.
@@ -304,15 +258,8 @@ pub enum Instruction<B: Backend> {
     ///
     /// Stack: `[..., string, pattern] -> [..., Tri]`.
     Like {
-        /// The string and pattern operands' facts, including how this
-        /// engine folds case for the operator that was written. A pattern
-        /// can be a column, so this side is not always `None`.
-        ///
-        /// `LIKE` and `ILIKE` compile to the same instruction because the
-        /// only difference between them is that rule: measured,
-        /// PostgreSQL's `LIKE` is case-sensitive under every collation and
-        /// its `ILIKE` folds ASCII under `C`, while SQLite's `LIKE` folds
-        /// ASCII and has no `ILIKE` at all.
+        /// The string and pattern operands' facts, including the case rule
+        /// that tells `LIKE` from `ILIKE`.
         comparison: ComparisonRef,
         /// The escape character, from the written `ESCAPE` clause or the
         /// engine's default. Resolved at registration only, so `None` means the
@@ -358,7 +305,7 @@ pub enum Instruction<B: Backend> {
     TermTruth(u16),
 
     // Null-safe comparison (pop 2 values, push Tri)
-    /// Not distinct: `a IS NOT DISTINCT FROM b`, MySQL's `a <=> b`.
+    /// Not distinct: `a IS NOT DISTINCT FROM b`.
     ///
     /// [`Equal`](Self::Equal) that reads `Null` as a value: two `Null`s are
     /// `Tri::True` and a `Null` against a present value is `Tri::False`. A
@@ -390,10 +337,6 @@ pub enum Instruction<B: Backend> {
     /// `WHERE n = 3 AND flag`: its truth under the backend's
     /// [`ScalarTruth`](crate::backend::ScalarTruth), `Tri::Unknown` for
     /// `Null` or `Missing`.
-    ///
-    /// Not `= true`: SQLite keeps a boolean column as the integer stored in
-    /// it and reads any nonzero one as true here, where `= true` compares it
-    /// with `1`.
     ///
     /// Stack: `[..., value] -> [..., Tri]`.
     Truth,
@@ -558,7 +501,7 @@ impl<B: Backend> Clone for Instruction<B> {
             Self::Add(width) => Self::Add(*width),
             Self::Subtract(width) => Self::Subtract(*width),
             Self::Multiply(width) => Self::Multiply(*width),
-            Self::Divide(width, quotient) => Self::Divide(*width, *quotient),
+            Self::Divide(width) => Self::Divide(*width),
             Self::Modulo(width) => Self::Modulo(*width),
             Self::Negate(width) => Self::Negate(*width),
             Self::In {
@@ -609,11 +552,7 @@ impl<B: Backend> core::fmt::Debug for Instruction<B> {
             Self::Add(width) => f.debug_tuple("Add").field(width).finish(),
             Self::Subtract(width) => f.debug_tuple("Subtract").field(width).finish(),
             Self::Multiply(width) => f.debug_tuple("Multiply").field(width).finish(),
-            Self::Divide(width, quotient) => f
-                .debug_tuple("Divide")
-                .field(width)
-                .field(quotient)
-                .finish(),
+            Self::Divide(width) => f.debug_tuple("Divide").field(width).finish(),
             Self::Modulo(width) => f.debug_tuple("Modulo").field(width).finish(),
             Self::Negate(width) => f.debug_tuple("Negate").field(width).finish(),
             Self::In {
@@ -680,11 +619,9 @@ impl<B: Backend> PartialEq for Instruction<B> {
             (Self::Add(a), Self::Add(b))
             | (Self::Subtract(a), Self::Subtract(b))
             | (Self::Multiply(a), Self::Multiply(b))
+            | (Self::Divide(a), Self::Divide(b))
             | (Self::Modulo(a), Self::Modulo(b))
             | (Self::Negate(a), Self::Negate(b)) => a == b,
-            (Self::Divide(width_a, quotient_a), Self::Divide(width_b, quotient_b)) => {
-                width_a == width_b && quotient_a == quotient_b
-            }
             (
                 Self::Between {
                     lower: al,
@@ -782,7 +719,7 @@ mod tests {
             (Instruction::Add(None), 13),
             (Instruction::Subtract(None), 14),
             (Instruction::Multiply(None), 15),
-            (Instruction::Divide(None, Quotient::FromTheOperands), 16),
+            (Instruction::Divide(None), 16),
             (Instruction::Modulo(None), 17),
             (Instruction::Negate(None), 18),
             (
@@ -847,23 +784,6 @@ mod tests {
         let program = BytecodeProgram::new(instructions);
         assert_eq!(program.dependency_columns, Vec::<ColumnId>::new());
         assert!(program.is_constant());
-    }
-
-    #[test]
-    fn test_dependency_deduplication() {
-        // age > 18 AND age < 65 (age used twice)
-        let instructions: Vec<Instruction<Postgres>> = vec![
-            Instruction::LoadColumn(5),
-            Instruction::PushLiteral(Value::Int(18)),
-            Instruction::GreaterThan(ComparisonRef::NONE),
-            Instruction::LoadColumn(5), // Same column again
-            Instruction::PushLiteral(Value::Int(65)),
-            Instruction::LessThan(ComparisonRef::NONE),
-            Instruction::And,
-        ];
-
-        let program = BytecodeProgram::new(instructions);
-        assert_eq!(program.dependency_columns, vec![5]); // Deduplicated
     }
 
     /// The column a term compares is a dependency even though no

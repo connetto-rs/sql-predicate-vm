@@ -88,8 +88,8 @@ impl fmt::Display for Interval {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::Interval;
-    use alloc::string::ToString;
     use core::cmp::Ordering;
+    use std::string::ToString;
 
     /// `1 mon` and `30 days` are one span to SQL and two cells to a row.
     #[test]
