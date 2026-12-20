@@ -12,7 +12,7 @@ use crate::backend::{Backend, Interval, ScalarFamily};
 use crate::compile::shape;
 use crate::literals::{interval_literal, resolve_column_ref, value_column};
 use crate::{CompileError, TableId};
-use sql_traits::prelude::DatabaseLike;
+use pg_diesel::PgDieselDatabase;
 use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value as SqlValue, ValueWithSpan};
 use std::string::ToString;
 
@@ -56,17 +56,17 @@ const fn is_temporal(kind: ScalarFamily) -> bool {
     )
 }
 
-fn operand<B: Backend, DB: DatabaseLike>(
+fn operand<B: Backend>(
     expr: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     depth: usize,
 ) -> Operand {
     if depth >= shape::MAX_EXPR_DEPTH {
         return Operand::Other;
     }
-    if let Some(column) = resolve_column_ref::<B, _>(value_column(expr), table_id, database) {
-        return match crate::catalog::column_scalar_kind::<B, _>(database, table_id, column)
+    if let Some(column) = resolve_column_ref::<B>(value_column(expr), table_id, database) {
+        return match crate::catalog::column_scalar_kind::<B>(database, table_id, column)
             .and_then(|kind| kind.family())
         {
             Some(kind) if is_temporal(kind) => Operand::Temporal {
@@ -93,14 +93,14 @@ fn operand<B: Backend, DB: DatabaseLike>(
             SqlValue::Null => Operand::Unknown(None),
             _ => Operand::Other,
         },
-        Expr::Nested(inner) => operand::<B, _>(inner, table_id, database, depth + 1),
+        Expr::Nested(inner) => operand::<B>(inner, table_id, database, depth + 1),
         // Only an interval and a number have a sign to flip, and PostgreSQL
         // has no unary `+ interval` operator, so a plus over an interval is
         // `Other` below.
         Expr::UnaryOp {
             op: sign @ (UnaryOperator::Plus | UnaryOperator::Minus),
             expr: inner,
-        } => match operand::<B, _>(inner, table_id, database, depth + 1) {
+        } => match operand::<B>(inner, table_id, database, depth + 1) {
             Operand::Temporal {
                 kind: ScalarFamily::Interval,
                 literal,
@@ -114,12 +114,12 @@ fn operand<B: Backend, DB: DatabaseLike>(
             _ => Operand::Other,
         },
         Expr::BinaryOp { left, op, right } => {
-            match plan::<B, _>(op, left, right, table_id, database, depth + 1) {
+            match plan::<B>(op, left, right, table_id, database, depth + 1) {
                 Ok(Some(plan)) => Operand::Temporal {
                     kind: plan.result,
                     literal: None,
                 },
-                Ok(None) => numeric_operation::<B, _>(left, right, table_id, database, depth),
+                Ok(None) => numeric_operation::<B>(left, right, table_id, database, depth),
                 Err(_) => Operand::Other,
             }
         }
@@ -128,16 +128,16 @@ fn operand<B: Backend, DB: DatabaseLike>(
 }
 
 /// Arithmetic over numbers alone, typed by its first number, or `Other`.
-fn numeric_operation<B: Backend, DB: DatabaseLike>(
+fn numeric_operation<B: Backend>(
     left: &Expr,
     right: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     depth: usize,
 ) -> Operand {
     match (
-        operand::<B, _>(left, table_id, database, depth + 1),
-        operand::<B, _>(right, table_id, database, depth + 1),
+        operand::<B>(left, table_id, database, depth + 1),
+        operand::<B>(right, table_id, database, depth + 1),
     ) {
         (Operand::Number(kind), Operand::Number(_) | Operand::Unknown(None))
         | (Operand::Unknown(None), Operand::Number(kind)) => Operand::Number(kind),
@@ -154,12 +154,12 @@ fn numeric_operation<B: Backend, DB: DatabaseLike>(
 /// by the database: one PostgreSQL has no operator for or cannot resolve,
 /// one over an engine without an interval, and a `timestamptz` moved by an
 /// interval its time zone could move.
-pub(super) fn plan<B: Backend, DB: DatabaseLike>(
+pub(super) fn plan<B: Backend>(
     op: &BinaryOperator,
     left: &Expr,
     right: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     depth: usize,
 ) -> Result<Option<TemporalPlan>, CompileError> {
     if !matches!(
@@ -173,8 +173,8 @@ pub(super) fn plan<B: Backend, DB: DatabaseLike>(
         return Ok(None);
     }
     let (left, right) = (
-        operand::<B, _>(left, table_id, database, depth),
-        operand::<B, _>(right, table_id, database, depth),
+        operand::<B>(left, table_id, database, depth),
+        operand::<B>(right, table_id, database, depth),
     );
     if left.kind().is_none() && right.kind().is_none() {
         return Ok(None);
@@ -315,14 +315,14 @@ fn scaled(span: Operand, by: Operand) -> Option<TemporalPlan> {
 }
 
 /// Whether `expr` is an interval, which unary `-` negates.
-pub(super) fn is_interval<B: Backend, DB: DatabaseLike>(
+pub(super) fn is_interval<B: Backend>(
     expr: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     depth: usize,
 ) -> bool {
     matches!(
-        operand::<B, _>(expr, table_id, database, depth),
+        operand::<B>(expr, table_id, database, depth),
         Operand::Temporal {
             kind: ScalarFamily::Interval,
             ..
@@ -363,15 +363,15 @@ mod tests {
     fn a_nested_interval_deeper_than_the_parser_ceiling_is_not_temporal() {
         let database = crate::testdb::database("CREATE TABLE t (id INT)");
         let table =
-            catalog::table_id::<Postgres, _>(&database, "t").expect("the catalog names the table");
+            catalog::table_id::<Postgres>(&database, "t").expect("the catalog names the table");
 
-        assert!(super::is_interval::<Postgres, _>(
+        assert!(super::is_interval::<Postgres>(
             &nested_interval(1),
             table,
             &database,
             0,
         ));
-        assert!(!super::is_interval::<Postgres, _>(
+        assert!(!super::is_interval::<Postgres>(
             &nested_interval(shape::MAX_EXPR_DEPTH + 8),
             table,
             &database,

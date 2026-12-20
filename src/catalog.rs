@@ -3,6 +3,7 @@
 
 use crate::backend::{Backend, ColumnComparison, ColumnComparisonOf, ScalarKind, ScalarKindOf};
 use crate::{ColumnId, TableId};
+use pg_diesel::PgDieselDatabase;
 use sql_traits::{
     prelude::{ColumnLike, DataTypeLike, DatabaseLike, EnumerationKind, TableLike},
     structs::TargetName,
@@ -28,8 +29,8 @@ use std::vec::Vec;
 /// `u32::MAX`. The cases are indistinguishable to callers, whose question
 /// is "which compact id, if any".
 #[must_use]
-pub fn table_id<B: Backend, DB: DatabaseLike>(database: &DB, table_name: &str) -> Option<TableId> {
-    table_id_for_name::<B, _>(database, TargetName::parse(table_name).ok()?)
+pub fn table_id<B: Backend>(database: &PgDieselDatabase, table_name: &str) -> Option<TableId> {
+    table_id_for_name::<B>(database, TargetName::parse(table_name).ok()?)
 }
 
 /// Resolve a name whose parts a caller already holds, quoting included.
@@ -43,8 +44,8 @@ pub fn table_id<B: Backend, DB: DatabaseLike>(database: &DB, table_name: &str) -
 /// The comparison is the engine's
 /// [`Backend::WRITTEN_TABLE_NAME_CASE`].
 #[must_use]
-pub fn table_id_for_name<B: Backend, DB: DatabaseLike>(
-    database: &DB,
+pub fn table_id_for_name<B: Backend>(
+    database: &PgDieselDatabase,
     target: TargetName<'_>,
 ) -> Option<TableId> {
     let table = database
@@ -72,8 +73,8 @@ pub fn table_id_for_name<B: Backend, DB: DatabaseLike>(
 /// perform, but it is still a walk: callers needing repeated lookups should
 /// keep the result.
 #[must_use]
-pub fn column_id<B: Backend, DB: DatabaseLike>(
-    database: &DB,
+pub fn column_id<B: Backend>(
+    database: &PgDieselDatabase,
     table_id: TableId,
     column_name: &str,
 ) -> Option<ColumnId> {
@@ -100,8 +101,8 @@ pub fn column_id<B: Backend, DB: DatabaseLike>(
 /// **Complexity**: O(n) per call where `n = table.number_of_columns()`, the
 /// same walk [`column_id`] performs.
 #[must_use]
-pub fn column_id_for_name<B: Backend, DB: DatabaseLike>(
-    database: &DB,
+pub fn column_id_for_name<B: Backend>(
+    database: &PgDieselDatabase,
     table_id: TableId,
     column_name: &str,
     column_name_is_quoted: bool,
@@ -127,8 +128,8 @@ pub fn column_id_for_name<B: Backend, DB: DatabaseLike>(
 /// declared type doesn't match any supported scalar (compiler surfaces
 /// this as [`crate::CompileError::UnsupportedSql`]).
 #[must_use]
-pub fn column_scalar_kind<B: Backend, DB: DatabaseLike>(
-    database: &DB,
+pub fn column_scalar_kind<B: Backend>(
+    database: &PgDieselDatabase,
     table_id: TableId,
     column_id: ColumnId,
 ) -> Option<ScalarKindOf<B>> {
@@ -137,7 +138,7 @@ pub fn column_scalar_kind<B: Backend, DB: DatabaseLike>(
     let column = table
         .column_by_id(usize::from(column_id), database)
         .ok()??;
-    classify_data_type::<B, _>(database, column.data_type(database))
+    classify_data_type::<B>(database, column.data_type(database))
 }
 
 /// Resolve an array column's declared element type into its runtime
@@ -148,8 +149,8 @@ pub fn column_scalar_kind<B: Backend, DB: DatabaseLike>(
 /// Returns `None` when the table or column id is unknown, when the column is
 /// not an array, or when its element type matches no supported scalar.
 #[must_use]
-pub fn column_array_element_kind<B: Backend, DB: DatabaseLike>(
-    database: &DB,
+pub fn column_array_element_kind<B: Backend>(
+    database: &PgDieselDatabase,
     table_id: TableId,
     column_id: ColumnId,
 ) -> Option<ScalarKindOf<B>> {
@@ -158,13 +159,13 @@ pub fn column_array_element_kind<B: Backend, DB: DatabaseLike>(
         .column_by_id(usize::from(column_id), database)
         .ok()??;
     let element = column.data_type(database).array_element(database)?;
-    classify_data_type::<B, _>(database, element)
+    classify_data_type::<B>(database, element)
 }
 
 /// Returns the scalar and comparison facts for one group-key column.
 #[must_use]
-pub fn column_comparison<B: Backend, DB: DatabaseLike>(
-    database: &DB,
+pub fn column_comparison<B: Backend>(
+    database: &PgDieselDatabase,
     table_id: TableId,
     column_id: ColumnId,
 ) -> Option<ColumnComparisonOf<B>> {
@@ -174,7 +175,7 @@ pub fn column_comparison<B: Backend, DB: DatabaseLike>(
         .column_by_id(usize::from(column_id), database)
         .ok()??;
     let data_type = column.data_type(database);
-    let kind = classify_data_type::<B, _>(database, data_type)?;
+    let kind = classify_data_type::<B>(database, data_type)?;
     let labels = (kind == ScalarKind::Builtin(crate::backend::DeclaredType::Enum))
         .then(|| enumerated_labels(database, data_type))
         .flatten();
@@ -189,9 +190,9 @@ pub fn column_comparison<B: Backend, DB: DatabaseLike>(
 
 /// Classify `data_type` into its runtime [`ScalarKind`]: an enumerated type,
 /// otherwise by name through [`classify_scalar_kind`].
-fn classify_data_type<B: Backend, DB: DatabaseLike>(
-    database: &DB,
-    data_type: &DB::DataType,
+fn classify_data_type<B: Backend>(
+    database: &PgDieselDatabase,
+    data_type: &<PgDieselDatabase as DatabaseLike>::DataType,
 ) -> Option<ScalarKindOf<B>> {
     if data_type
         .enumeration(database)
@@ -203,9 +204,9 @@ fn classify_data_type<B: Backend, DB: DatabaseLike>(
 }
 
 /// The labels of the enumerated type `data_type` names, in declared order.
-fn enumerated_labels<DB: DatabaseLike>(
-    database: &DB,
-    data_type: &DB::DataType,
+fn enumerated_labels(
+    database: &PgDieselDatabase,
+    data_type: &<PgDieselDatabase as DatabaseLike>::DataType,
 ) -> Option<Vec<String>> {
     Some(
         data_type
@@ -239,8 +240,8 @@ pub fn classify_scalar_kind<B: Backend>(declared_type: &str) -> Option<ScalarKin
 /// "which builtin is this", and each caller refuses it in its own terms.
 /// Use [`column_scalar_kind`] where a custom column has to be served.
 #[must_use]
-pub fn column_scalar_family<DB: DatabaseLike>(
-    database: &DB,
+pub fn column_scalar_family(
+    database: &PgDieselDatabase,
     table_id: TableId,
     column_id: ColumnId,
 ) -> Option<crate::backend::ScalarFamily> {

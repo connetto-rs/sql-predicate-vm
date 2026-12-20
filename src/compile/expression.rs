@@ -9,7 +9,7 @@ use crate::literals::typed_constant::is_typed_constant;
 use crate::literals::{coalesce_arguments, resolve_column_ref, value_column, SqlLiteralParse};
 use crate::{BytecodeProgram, Instruction, Tri};
 use crate::{CompileError, TableId};
-use sql_traits::prelude::DatabaseLike;
+use pg_diesel::PgDieselDatabase;
 use sqlparser::ast::{
     BinaryOperator, Expr, InTarget, UnaryOperator, Value as SqlValue, ValueWithSpan,
 };
@@ -25,14 +25,13 @@ use std::vec::Vec;
 /// A value kind rather than the column's declared type, because that is what
 /// a literal can be parsed at: the spelling `'0.1'` says nothing about the
 /// width the column declares.
-fn column_scalar_of<B: Backend, DB: DatabaseLike>(
+fn column_scalar_of<B: Backend>(
     expr: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Option<ValueKindOf<B>> {
-    let col = resolve_column_ref::<B, _>(value_column(expr), table_id, database)?;
-    crate::catalog::column_scalar_kind::<B, _>(database, table_id, col)
-        .map(|kind| kind.value_kind())
+    let col = resolve_column_ref::<B>(value_column(expr), table_id, database)?;
+    crate::catalog::column_scalar_kind::<B>(database, table_id, col).map(|kind| kind.value_kind())
 }
 
 /// The [`crate::backend::ScalarKind`] of the first column `expr` names, looking
@@ -45,13 +44,13 @@ fn column_scalar_of<B: Backend, DB: DatabaseLike>(
 /// Stops at [`shape::MAX_EXPR_DEPTH`], the ceiling compilation itself
 /// refuses past, so a flat operator chain cannot walk the stack down here
 /// before the compiler reports it.
-pub(super) fn nested_column_scalar_of<B: Backend, DB: DatabaseLike>(
+pub(super) fn nested_column_scalar_of<B: Backend>(
     expr: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     depth: usize,
 ) -> Option<ValueKindOf<B>> {
-    if let Some(kind) = column_scalar_of::<B, _>(expr, table_id, database) {
+    if let Some(kind) = column_scalar_of::<B>(expr, table_id, database) {
         return Some(kind);
     }
     if depth >= shape::MAX_EXPR_DEPTH {
@@ -59,7 +58,7 @@ pub(super) fn nested_column_scalar_of<B: Backend, DB: DatabaseLike>(
     }
     match expr {
         Expr::BinaryOp { left, op, right } => {
-            if let Ok(Some(plan)) = super::temporal_arithmetic::plan::<B, _>(
+            if let Ok(Some(plan)) = super::temporal_arithmetic::plan::<B>(
                 op,
                 left,
                 right,
@@ -69,11 +68,11 @@ pub(super) fn nested_column_scalar_of<B: Backend, DB: DatabaseLike>(
             ) {
                 return Some(plan.result.into());
             }
-            nested_column_scalar_of::<B, _>(left, table_id, database, depth + 1)
-                .or_else(|| nested_column_scalar_of::<B, _>(right, table_id, database, depth + 1))
+            nested_column_scalar_of::<B>(left, table_id, database, depth + 1)
+                .or_else(|| nested_column_scalar_of::<B>(right, table_id, database, depth + 1))
         }
         Expr::UnaryOp { expr, .. } | Expr::Nested(expr) => {
-            nested_column_scalar_of::<B, _>(expr, table_id, database, depth + 1)
+            nested_column_scalar_of::<B>(expr, table_id, database, depth + 1)
         }
         _ => None,
     }
@@ -87,15 +86,15 @@ pub(super) fn nested_column_scalar_of<B: Backend, DB: DatabaseLike>(
 /// at the decimal. Two sides naming other different kinds are refused to a
 /// read. With no literal naming a kind either, as in `NULL = NULL`, it is
 /// text.
-fn comparison_target<B: Backend + SqlLiteralParse, DB: DatabaseLike>(
+fn comparison_target<B: Backend + SqlLiteralParse>(
     left: &Expr,
     right: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     depth: usize,
 ) -> Result<ValueKindOf<B>, CompileError> {
-    if let Some(kind) = nested_column_scalar_of::<B, _>(left, table_id, database, depth)
-        .or_else(|| nested_column_scalar_of::<B, _>(right, table_id, database, depth))
+    if let Some(kind) = nested_column_scalar_of::<B>(left, table_id, database, depth)
+        .or_else(|| nested_column_scalar_of::<B>(right, table_id, database, depth))
     {
         return Ok(kind);
     }
@@ -122,16 +121,16 @@ fn comparison_target<B: Backend + SqlLiteralParse, DB: DatabaseLike>(
 /// of a kind that is not numeric is refused to a read unless it is
 /// `inherited`. With no literal naming a kind either, the operands are read
 /// at `inherited`.
-fn arithmetic_target<B: Backend, DB: DatabaseLike>(
+fn arithmetic_target<B: Backend>(
     left: &Expr,
     right: &Expr,
     inherited: ValueKindOf<B>,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     depth: usize,
 ) -> Result<ValueKindOf<B>, CompileError> {
-    if let Some(kind) = nested_column_scalar_of::<B, _>(left, table_id, database, depth)
-        .or_else(|| nested_column_scalar_of::<B, _>(right, table_id, database, depth))
+    if let Some(kind) = nested_column_scalar_of::<B>(left, table_id, database, depth)
+        .or_else(|| nested_column_scalar_of::<B>(right, table_id, database, depth))
     {
         return Ok(kind);
     }
@@ -212,14 +211,14 @@ fn agreeing_kind<B: Backend>(
 ///
 /// A side reading no column is routed to the engine rather than read as text
 /// and refused as a bad literal.
-fn tested_side_kind<B: Backend, DB: DatabaseLike>(
+fn tested_side_kind<B: Backend>(
     tested: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     depth: usize,
     keyword: &str,
 ) -> Result<ValueKindOf<B>, CompileError> {
-    nested_column_scalar_of::<B, _>(tested, table_id, database, depth).ok_or_else(|| {
+    nested_column_scalar_of::<B>(tested, table_id, database, depth).ok_or_else(|| {
         CompileError::UnsupportedSql(format!(
             "{keyword} is served over a tested side reading a column of the table"
         ))
@@ -249,19 +248,19 @@ fn refuse_foreign_constant<B: Backend>(
 /// column. PostgreSQL has no operator between an enumerated type and
 /// another, and compares a `char(n)` with a `text` constant as `text`, with
 /// its padding dropped, where the column's own comparison keeps it.
-fn refuse_constant_beside_column<B: SqlLiteralParse, DB: DatabaseLike>(
+fn refuse_constant_beside_column<B: SqlLiteralParse>(
     tested: &Expr,
     constant: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Result<(), CompileError> {
     use crate::backend::{DeclaredType, TextWidth};
 
     if !is_folded_constant::<B>(constant) {
         return Ok(());
     }
-    let declared = resolve_column_ref::<B, _>(value_column(tested), table_id, database)
-        .and_then(|column| crate::catalog::column_scalar_kind::<B, _>(database, table_id, column))
+    let declared = resolve_column_ref::<B>(value_column(tested), table_id, database)
+        .and_then(|column| crate::catalog::column_scalar_kind::<B>(database, table_id, column))
         .and_then(|kind| kind.declared_type());
     if matches!(
         declared,
@@ -333,16 +332,16 @@ where
 }
 
 /// Whether `expr`, parentheses aside, names a boolean column of the table.
-fn is_boolean_column<B: Backend, DB: DatabaseLike>(
+fn is_boolean_column<B: Backend>(
     expr: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> bool {
     let mut bare = value_column(expr);
     while let Expr::Nested(inner) = bare {
         bare = inner;
     }
-    resolve_column_ref::<B, _>(bare, table_id, database).is_some_and(|column| {
+    resolve_column_ref::<B>(bare, table_id, database).is_some_and(|column| {
         crate::catalog::column_scalar_family(database, table_id, column) == Some(ScalarFamily::Bool)
     })
 }
@@ -351,10 +350,10 @@ fn is_boolean_column<B: Backend, DB: DatabaseLike>(
 ///
 /// A boolean column reads as its own truth, a boolean literal keeps the
 /// `= true` comparison, and any other value is routed to the engine.
-fn ensure_condition<B, DB: DatabaseLike>(
+fn ensure_condition<B>(
     expr: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     out: &mut Compiling<B>,
 ) -> Result<(), CompileError>
 where
@@ -363,7 +362,7 @@ where
     if out.out.last().is_some_and(instruction_is_tri_typed) {
         return Ok(());
     }
-    if is_boolean_column::<B, _>(expr, table_id, database) {
+    if is_boolean_column::<B>(expr, table_id, database) {
         out.push(Instruction::Truth);
         return Ok(());
     }
@@ -398,17 +397,17 @@ where
 /// A membership term compiles to one [`Instruction::TermTruth`] and travels out
 /// beside the program: the VM is handed its truth rather than computing it,
 /// because the same row admits different subscribers through it.
-pub(super) fn compile_expression<B, DB: DatabaseLike>(
+pub(super) fn compile_expression<B>(
     expr: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     canonicalizer: &Canonicalizer<'_>,
 ) -> Result<(BytecodeProgram<B>, Vec<CompiledTerm>), CompileError>
 where
     B: Backend + SqlLiteralParse,
 {
     let mut compiling: Compiling<B> = Compiling::new();
-    compile_expr_recursive::<B, _>(
+    compile_expr_recursive::<B>(
         expr,
         table_id,
         database,
@@ -416,7 +415,7 @@ where
         0,
         ScalarFamily::Bool.into(),
     )?;
-    ensure_condition::<B, _>(expr, table_id, database, &mut compiling)?;
+    ensure_condition::<B>(expr, table_id, database, &mut compiling)?;
     let terms = canonicalize_term_slots(&mut compiling, canonicalizer)?;
     let columns = term_columns(&terms);
     Ok((
@@ -484,14 +483,14 @@ fn canonicalize_term_slots<B: Backend>(
 ///
 /// Stops at [`shape::MAX_EXPR_DEPTH`], the ceiling compilation itself
 /// refuses past.
-fn result_width<B: Backend, DB: DatabaseLike>(
+fn result_width<B: Backend>(
     expr: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     depth: usize,
 ) -> ResultWidth {
-    if let Some(column) = resolve_column_ref::<B, _>(value_column(expr), table_id, database) {
-        return crate::catalog::column_comparison::<B, _>(database, table_id, column)
+    if let Some(column) = resolve_column_ref::<B>(value_column(expr), table_id, database) {
+        return crate::catalog::column_comparison::<B>(database, table_id, column)
             .and_then(|facts| facts.kind.declared_type())
             .and_then(crate::backend::DeclaredType::numeric_width);
     }
@@ -505,7 +504,7 @@ fn result_width<B: Backend, DB: DatabaseLike>(
     }
     match expr {
         Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } => {
-            result_width::<B, _>(inner, table_id, database, depth + 1)
+            result_width::<B>(inner, table_id, database, depth + 1)
         }
         Expr::BinaryOp {
             left,
@@ -517,8 +516,8 @@ fn result_width<B: Backend, DB: DatabaseLike>(
                 | BinaryOperator::Modulo,
             right,
         } => B::arithmetic_width(
-            result_width::<B, _>(left, table_id, database, depth + 1),
-            result_width::<B, _>(right, table_id, database, depth + 1),
+            result_width::<B>(left, table_id, database, depth + 1),
+            result_width::<B>(right, table_id, database, depth + 1),
         ),
         _ => None,
     }
@@ -596,10 +595,10 @@ impl<B: Backend> From<ScalarFamily> for LiteralTarget<B> {
 /// comparison / arithmetic / IN / BETWEEN / LIKE arms override it per
 /// child by peeking at the sibling.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn compile_expr_recursive<B, DB: DatabaseLike>(
+fn compile_expr_recursive<B>(
     expr: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     out: &mut Compiling<B>,
     depth: usize,
     target: LiteralTarget<B>,
@@ -627,7 +626,7 @@ where
             match op {
                 // Short-circuit logical operators.
                 BinaryOperator::And => {
-                    compile_expr_recursive::<B, _>(
+                    compile_expr_recursive::<B>(
                         left,
                         table_id,
                         database,
@@ -635,13 +634,13 @@ where
                         depth + 1,
                         ScalarFamily::Bool.into(),
                     )?;
-                    ensure_condition::<B, _>(left, table_id, database, out)?;
+                    ensure_condition::<B>(left, table_id, database, out)?;
 
                     let jump_idx = out.len();
                     out.push(Instruction::JumpIfFalse(0)); // offset backfilled once rhs length is known (line 213)
 
                     let rhs_start = out.len();
-                    compile_expr_recursive::<B, _>(
+                    compile_expr_recursive::<B>(
                         right,
                         table_id,
                         database,
@@ -649,14 +648,14 @@ where
                         depth + 1,
                         ScalarFamily::Bool.into(),
                     )?;
-                    ensure_condition::<B, _>(right, table_id, database, out)?;
+                    ensure_condition::<B>(right, table_id, database, out)?;
                     out.push(Instruction::And);
 
                     let rhs_len = out.len() - rhs_start;
                     out[jump_idx] = Instruction::JumpIfFalse(rhs_len + 1);
                 }
                 BinaryOperator::Or => {
-                    compile_expr_recursive::<B, _>(
+                    compile_expr_recursive::<B>(
                         left,
                         table_id,
                         database,
@@ -664,13 +663,13 @@ where
                         depth + 1,
                         ScalarFamily::Bool.into(),
                     )?;
-                    ensure_condition::<B, _>(left, table_id, database, out)?;
+                    ensure_condition::<B>(left, table_id, database, out)?;
 
                     let jump_idx = out.len();
                     out.push(Instruction::JumpIfTrue(0)); // offset backfilled once rhs length is known (line 240)
 
                     let rhs_start = out.len();
-                    compile_expr_recursive::<B, _>(
+                    compile_expr_recursive::<B>(
                         right,
                         table_id,
                         database,
@@ -678,7 +677,7 @@ where
                         depth + 1,
                         ScalarFamily::Bool.into(),
                     )?;
-                    ensure_condition::<B, _>(right, table_id, database, out)?;
+                    ensure_condition::<B>(right, table_id, database, out)?;
                     out.push(Instruction::Or);
 
                     let rhs_len = out.len() - rhs_start;
@@ -699,14 +698,14 @@ where
                 }
                 _ => {
                     // A name resolving to no column falls to the generic arms, whose refusal names it.
-                    if caller_term::<B, _>(expr, table_id, database, out)? {
+                    if caller_term::<B>(expr, table_id, database, out)? {
                         return Ok(());
                     }
                     refuse_condition_operand(left)?;
                     refuse_condition_operand(right)?;
-                    refuse_literal_foreign_to_coalesce::<B, _>(left, right, table_id, database)?;
-                    refuse_constant_beside_column::<B, _>(left, right, table_id, database)?;
-                    refuse_constant_beside_column::<B, _>(right, left, table_id, database)?;
+                    refuse_literal_foreign_to_coalesce::<B>(left, right, table_id, database)?;
+                    refuse_constant_beside_column::<B>(left, right, table_id, database)?;
+                    refuse_constant_beside_column::<B>(right, left, table_id, database)?;
                     if matches!(
                         op,
                         BinaryOperator::Plus
@@ -723,10 +722,10 @@ where
 
                     // An interval, or a date or time it moves, reads each
                     // operand at its own kind and answers a third.
-                    if let Some(plan) = super::temporal_arithmetic::plan::<B, _>(
+                    if let Some(plan) = super::temporal_arithmetic::plan::<B>(
                         op, left, right, table_id, database, depth,
                     )? {
-                        compile_expr_recursive::<B, _>(
+                        compile_expr_recursive::<B>(
                             left,
                             table_id,
                             database,
@@ -734,7 +733,7 @@ where
                             depth + 1,
                             plan.left.into(),
                         )?;
-                        compile_expr_recursive::<B, _>(
+                        compile_expr_recursive::<B>(
                             right,
                             table_id,
                             database,
@@ -742,7 +741,7 @@ where
                             depth + 1,
                             plan.right.into(),
                         )?;
-                        let width = result_width::<B, _>(expr, table_id, database, depth);
+                        let width = result_width::<B>(expr, table_id, database, depth);
                         let instruction = match op {
                             BinaryOperator::Plus => Instruction::Add(width),
                             BinaryOperator::Minus => Instruction::Subtract(width),
@@ -765,19 +764,12 @@ where
                             | BinaryOperator::Divide
                             | BinaryOperator::Modulo
                     ) {
-                        arithmetic_target::<B, _>(
-                            left,
-                            right,
-                            target.kind,
-                            table_id,
-                            database,
-                            depth,
-                        )?
+                        arithmetic_target::<B>(left, right, target.kind, table_id, database, depth)?
                     } else {
-                        comparison_target::<B, _>(left, right, table_id, database, depth)?
+                        comparison_target::<B>(left, right, table_id, database, depth)?
                     };
-                    let width = |side: &Expr| result_width::<B, _>(side, table_id, database, depth);
-                    compile_expr_recursive::<B, _>(
+                    let width = |side: &Expr| result_width::<B>(side, table_id, database, depth);
+                    compile_expr_recursive::<B>(
                         left,
                         table_id,
                         database,
@@ -785,7 +777,7 @@ where
                         depth + 1,
                         LiteralTarget::beside(child_target, width(right)),
                     )?;
-                    compile_expr_recursive::<B, _>(
+                    compile_expr_recursive::<B>(
                         right,
                         table_id,
                         database,
@@ -866,12 +858,12 @@ where
                         | BinaryOperator::Divide
                         | BinaryOperator::Modulo => {
                             refuse_null_arithmetic::<B>(&[left, right])?;
-                            refuse_non_numeric_operand::<B, _>(left, table_id, database, depth)?;
-                            refuse_non_numeric_operand::<B, _>(right, table_id, database, depth)?;
-                            refuse_mixed_arithmetic::<B, _>(
+                            refuse_non_numeric_operand::<B>(left, table_id, database, depth)?;
+                            refuse_non_numeric_operand::<B>(right, table_id, database, depth)?;
+                            refuse_mixed_arithmetic::<B>(
                                 op, left, right, table_id, database, depth,
                             )?;
-                            let width = result_width::<B, _>(expr, table_id, database, depth);
+                            let width = result_width::<B>(expr, table_id, database, depth);
                             let instruction = match op {
                                 BinaryOperator::Plus => Instruction::Add(width),
                                 BinaryOperator::Minus => Instruction::Subtract(width),
@@ -901,7 +893,7 @@ where
 
         col_expr @ (Expr::Identifier(_) | Expr::CompoundIdentifier(_)) => {
             let col_id =
-                resolve_column_ref::<B, _>(col_expr, table_id, database).ok_or_else(|| {
+                resolve_column_ref::<B>(col_expr, table_id, database).ok_or_else(|| {
                     let col_name = match col_expr {
                         Expr::Identifier(ident) => ident.value.clone(),
                         Expr::CompoundIdentifier(parts) => parts[1].value.clone(),
@@ -914,7 +906,7 @@ where
                 })?;
             // Reject a column whose declared type the runtime decoder cannot
             // resolve against the catalog (an unsupported SQL type).
-            crate::catalog::column_scalar_kind::<B, _>(database, table_id, col_id)
+            crate::catalog::column_scalar_kind::<B>(database, table_id, col_id)
                 .ok_or_else(|| {
                     CompileError::UnsupportedSql(format!(
                         "Column {col_id} of table {table_id} has an unsupported SQL type for the compiler"
@@ -954,7 +946,7 @@ where
         } => {
             if let Expr::Tuple(fields) = expr.as_ref() {
                 let disjunction = shape::row_value_in_disjunction(fields, list)?;
-                compile_expr_recursive::<B, _>(
+                compile_expr_recursive::<B>(
                     &disjunction,
                     table_id,
                     database,
@@ -968,9 +960,9 @@ where
                 return Ok(());
             }
             refuse_condition_operand(expr)?;
-            let list_target = tested_side_kind::<B, _>(expr, table_id, database, depth, "IN")?;
+            let list_target = tested_side_kind::<B>(expr, table_id, database, depth, "IN")?;
 
-            compile_expr_recursive::<B, _>(
+            compile_expr_recursive::<B>(
                 expr,
                 table_id,
                 database,
@@ -979,11 +971,11 @@ where
                 list_target.into(),
             )?;
 
-            let tested_width = result_width::<B, _>(expr, table_id, database, depth);
+            let tested_width = result_width::<B>(expr, table_id, database, depth);
             let mut literals: Vec<Value<B>> = Vec::with_capacity(list.len());
             for item in list {
-                refuse_literal_foreign_to_coalesce::<B, _>(expr, item, table_id, database)?;
-                refuse_constant_beside_column::<B, _>(expr, item, table_id, database)?;
+                refuse_literal_foreign_to_coalesce::<B>(expr, item, table_id, database)?;
+                refuse_constant_beside_column::<B>(expr, item, table_id, database)?;
                 match item {
                     Expr::Value(val) => literals.push(B::parse_literal_beside(
                         &val.value,
@@ -1051,16 +1043,14 @@ where
                 return Err(negated_term_refusal());
             }
 
-            if caller_term::<B, _>(expr, table_id, database, out)? {
+            if caller_term::<B>(expr, table_id, database, out)? {
                 return Ok(());
             }
 
             // The row-value form compares several columns at once, and the
             // same relationship translates through the EXISTS spelling, so the
             // refusal names the respelling rather than a resolution problem.
-            if matches!(tested.as_ref(), Expr::Tuple(_))
-                && !is_lifted_caller::<B, _>(expr, database)
-            {
+            if matches!(tested.as_ref(), Expr::Tuple(_)) && !is_lifted_caller::<B>(expr, database) {
                 return Err(CompileError::MembershipTermRefused(
                     "a row-value IN compares several columns at once, which SubQL serves \
                      through the EXISTS spelling instead: EXISTS (SELECT 1 FROM member m \
@@ -1070,7 +1060,7 @@ where
                 ));
             }
 
-            let Some(column) = resolve_column_ref::<B, _>(tested, table_id, database) else {
+            let Some(column) = resolve_column_ref::<B>(tested, table_id, database) else {
                 return Err(CompileError::UnsupportedSql(
                     "A membership subquery must test a column of the subscribed table. SubQL \
                      reads that column off each changed row to decide which subscribers the row \
@@ -1093,8 +1083,7 @@ where
             if *negated {
                 return Err(negated_term_refusal());
             }
-            let columns =
-                shape::check_membership_exists_bound::<B, _>(subquery, table_id, database)?;
+            let columns = shape::check_membership_exists_bound::<B>(subquery, table_id, database)?;
             let slot = out.term_slot(expr, columns)?;
             out.push(Instruction::TermTruth(slot));
         }
@@ -1109,15 +1098,14 @@ where
             for operand in [expr, low, high] {
                 refuse_condition_operand(operand)?;
             }
-            let range_target =
-                tested_side_kind::<B, _>(expr, table_id, database, depth, "BETWEEN")?;
+            let range_target = tested_side_kind::<B>(expr, table_id, database, depth, "BETWEEN")?;
             for bound in [low, high] {
-                refuse_literal_foreign_to_coalesce::<B, _>(expr, bound, table_id, database)?;
-                refuse_constant_beside_column::<B, _>(expr, bound, table_id, database)?;
+                refuse_literal_foreign_to_coalesce::<B>(expr, bound, table_id, database)?;
+                refuse_constant_beside_column::<B>(expr, bound, table_id, database)?;
             }
 
             // Stack order: value, lower, upper.
-            compile_expr_recursive::<B, _>(
+            compile_expr_recursive::<B>(
                 expr,
                 table_id,
                 database,
@@ -1127,10 +1115,10 @@ where
             )?;
             let bound_target = LiteralTarget::beside(
                 range_target,
-                result_width::<B, _>(expr, table_id, database, depth),
+                result_width::<B>(expr, table_id, database, depth),
             );
-            compile_expr_recursive::<B, _>(low, table_id, database, out, depth + 1, bound_target)?;
-            compile_expr_recursive::<B, _>(high, table_id, database, out, depth + 1, bound_target)?;
+            compile_expr_recursive::<B>(low, table_id, database, out, depth + 1, bound_target)?;
+            compile_expr_recursive::<B>(high, table_id, database, out, depth + 1, bound_target)?;
 
             // Two ordered comparisons, and each resolves its own rule.
             // The upper bound used to be built from the lower's left
@@ -1170,11 +1158,11 @@ where
 
         // NULL Checks
         Expr::IsNull { expr: inner, .. } => {
-            compile_null_test::<B, _>(inner, false, table_id, database, out, depth)?;
+            compile_null_test::<B>(inner, false, table_id, database, out, depth)?;
         }
 
         Expr::IsNotNull { expr: inner, .. } => {
-            compile_null_test::<B, _>(inner, true, table_id, database, out, depth)?;
+            compile_null_test::<B>(inner, true, table_id, database, out, depth)?;
         }
 
         // Unary Operations
@@ -1197,29 +1185,29 @@ where
             // A negated caller comparison is refused for its own reason: the
             // negation admits every other subscriber, including through a NULL
             // cell that SQL's three-valued logic admits for nobody.
-            if matches!(op, UnaryOperator::Not) && contains_lifted_caller::<B, _>(inner, database) {
+            if matches!(op, UnaryOperator::Not) && contains_lifted_caller::<B>(inner, database) {
                 return Err(negated_caller_refusal());
             }
 
-            compile_expr_recursive::<B, _>(inner, table_id, database, out, depth + 1, target)?;
+            compile_expr_recursive::<B>(inner, table_id, database, out, depth + 1, target)?;
 
             match op {
                 UnaryOperator::Not => {
-                    ensure_condition::<B, _>(inner, table_id, database, out)?;
+                    ensure_condition::<B>(inner, table_id, database, out)?;
                     out.push(Instruction::Not);
                 }
                 UnaryOperator::Plus => {
-                    refuse_non_numeric_operand::<B, _>(inner, table_id, database, depth)?;
+                    refuse_non_numeric_operand::<B>(inner, table_id, database, depth)?;
                     // Unary + emits nothing over a number.
                 }
                 UnaryOperator::Minus => {
                     refuse_null_arithmetic::<B>(&[inner])?;
-                    if !super::temporal_arithmetic::is_interval::<B, _>(
+                    if !super::temporal_arithmetic::is_interval::<B>(
                         inner, table_id, database, depth,
                     ) {
-                        refuse_non_numeric_operand::<B, _>(inner, table_id, database, depth)?;
+                        refuse_non_numeric_operand::<B>(inner, table_id, database, depth)?;
                     }
-                    out.push(Instruction::Negate(result_width::<B, _>(
+                    out.push(Instruction::Negate(result_width::<B>(
                         inner, table_id, database, depth,
                     )));
                 }
@@ -1238,7 +1226,7 @@ where
             negated,
             escape_char,
             ..
-        } => compile_pattern_match::<B, _>(
+        } => compile_pattern_match::<B>(
             PatternMatch {
                 expr,
                 pattern,
@@ -1259,7 +1247,7 @@ where
             negated,
             escape_char,
             ..
-        } => compile_pattern_match::<B, _>(
+        } => compile_pattern_match::<B>(
             PatternMatch {
                 expr,
                 pattern,
@@ -1288,11 +1276,11 @@ where
                 Expr::IsUnknown(_) => (Tri::Unknown, false),
                 _ => (Tri::Unknown, true),
             };
-            compile_truth_test::<B, _>(condition, value, negated, table_id, database, out, depth)?;
+            compile_truth_test::<B>(condition, value, negated, table_id, database, out, depth)?;
         }
 
         Expr::IsNotDistinctFrom(left, right) | Expr::IsDistinctFrom(left, right) => {
-            compile_null_safe_equality::<B, _>(
+            compile_null_safe_equality::<B>(
                 (left, right),
                 matches!(expr, Expr::IsDistinctFrom(..)),
                 table_id,
@@ -1303,12 +1291,12 @@ where
         }
 
         Expr::Function(_) if coalesce_arguments(expr).is_some() => {
-            compile_coalesce::<B, _>(expr, table_id, database, out, depth)?;
+            compile_coalesce::<B>(expr, table_id, database, out, depth)?;
         }
 
         // Nested Expressions (parentheses)
         Expr::Nested(inner) => {
-            compile_expr_recursive::<B, _>(inner, table_id, database, out, depth + 1, target)?;
+            compile_expr_recursive::<B>(inner, table_id, database, out, depth + 1, target)?;
         }
 
         // `= ANY` and `<> ALL` over a constant array compare with its elements,
@@ -1319,8 +1307,8 @@ where
             right,
             ..
         } if is_folded_constant::<B>(right) => {
-            if !caller_term::<B, _>(expr, table_id, database, out)? {
-                compile_constant_membership::<B, _>(
+            if !caller_term::<B>(expr, table_id, database, out)? {
+                compile_constant_membership::<B>(
                     (left, right),
                     false,
                     table_id,
@@ -1335,19 +1323,12 @@ where
             compare_op: BinaryOperator::NotEq,
             right,
         } if is_folded_constant::<B>(right) => {
-            compile_constant_membership::<B, _>(
-                (left, right),
-                true,
-                table_id,
-                database,
-                out,
-                depth,
-            )?;
+            compile_constant_membership::<B>((left, right), true, table_id, database, out, depth)?;
         }
 
         // `= ANY(<call>)` is a caller comparison over a set or nothing SubQL runs.
         Expr::AnyOp { .. } => {
-            if !caller_term::<B, _>(expr, table_id, database, out)? {
+            if !caller_term::<B>(expr, table_id, database, out)? {
                 return Err(unsupported_expression(expr));
             }
         }
@@ -1366,15 +1347,15 @@ fn is_folded_constant<B: SqlLiteralParse>(expr: &Expr) -> bool {
 
 /// Whether `expr` compares columns with the caller. A call the backend
 /// folds is a constant instead.
-fn is_lifted_caller<B: SqlLiteralParse, DB: DatabaseLike>(expr: &Expr, database: &DB) -> bool {
-    lifted_caller::<B, _>(expr, database).is_some()
+fn is_lifted_caller<B: SqlLiteralParse>(expr: &Expr, database: &PgDieselDatabase) -> bool {
+    lifted_caller::<B>(expr, database).is_some()
 }
 
 /// The comparison with the caller `expr` is, unless it is none or the
 /// backend folds its call to a constant.
-fn lifted_caller<'a, B: SqlLiteralParse, DB: DatabaseLike>(
+fn lifted_caller<'a, B: SqlLiteralParse>(
     expr: &'a Expr,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Option<shape::CallerComparison<'a>> {
     shape::caller_comparison(expr).filter(|comparison| match comparison.read {
         shape::CallerRead::Call(call) => !B::folds_constant(call, database),
@@ -1383,11 +1364,8 @@ fn lifted_caller<'a, B: SqlLiteralParse, DB: DatabaseLike>(
 }
 
 /// Whether a comparison [`is_lifted_caller`] lifts lies anywhere in `expr`.
-fn contains_lifted_caller<B: SqlLiteralParse, DB: DatabaseLike>(
-    expr: &Expr,
-    database: &DB,
-) -> bool {
-    shape::contains_matching(expr, &|inner| is_lifted_caller::<B, _>(inner, database))
+fn contains_lifted_caller<B: SqlLiteralParse>(expr: &Expr, database: &PgDieselDatabase) -> bool {
+    shape::contains_matching(expr, &|inner| is_lifted_caller::<B>(inner, database))
 }
 
 /// Lower `tested = ANY(constant)`, or `tested <> ALL(constant)` when
@@ -1396,11 +1374,11 @@ fn contains_lifted_caller<B: SqlLiteralParse, DB: DatabaseLike>(
 /// An empty array answers `false` for `= ANY` and `true` for `<> ALL` on
 /// every row, a `NULL` tested value included, and a `NULL` array answers
 /// `NULL`.
-fn compile_constant_membership<B, DB: DatabaseLike>(
+fn compile_constant_membership<B>(
     (tested, constant): (&Expr, &Expr),
     negated: bool,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     out: &mut Compiling<B>,
     depth: usize,
 ) -> Result<(), CompileError>
@@ -1409,8 +1387,8 @@ where
 {
     let keyword = if negated { "<> ALL" } else { "= ANY" };
     refuse_condition_operand(tested)?;
-    let target = tested_side_kind::<B, _>(tested, table_id, database, depth, keyword)?;
-    refuse_constant_beside_column::<B, _>(tested, constant, table_id, database)?;
+    let target = tested_side_kind::<B>(tested, table_id, database, depth, keyword)?;
+    refuse_constant_beside_column::<B>(tested, constant, table_id, database)?;
     let (kind, literals) = B::constant_elements(constant, database)?;
     if kind != target {
         return Err(CompileError::UnsupportedSql(format!(
@@ -1430,7 +1408,7 @@ where
         out.push(Instruction::Truth);
         return Ok(());
     }
-    compile_expr_recursive::<B, _>(tested, table_id, database, out, depth + 1, target.into())?;
+    compile_expr_recursive::<B>(tested, table_id, database, out, depth + 1, target.into())?;
     let comparison = out.comparison_for(
         tested,
         constant,
@@ -1467,22 +1445,22 @@ fn unsupported_expression(expr: &Expr) -> CompileError {
 /// states are what the term admits. Whether the call names the caller, and
 /// whether it names one value, a set or a set of rows, is registration's
 /// question, answered by the deployment.
-fn caller_term<B, DB: DatabaseLike>(
+fn caller_term<B>(
     expr: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     out: &mut Compiling<B>,
 ) -> Result<bool, CompileError>
 where
     B: Backend + SqlLiteralParse,
 {
-    let Some(comparison) = lifted_caller::<B, _>(expr, database) else {
+    let Some(comparison) = lifted_caller::<B>(expr, database) else {
         return Ok(false);
     };
     let Some(columns) = comparison
         .columns
         .iter()
-        .map(|column| resolve_column_ref::<B, _>(column, table_id, database))
+        .map(|column| resolve_column_ref::<B>(column, table_id, database))
         .collect::<Option<Vec<_>>>()
     else {
         return Ok(false);
@@ -1508,10 +1486,10 @@ struct PatternMatch<'sql> {
 
 /// Lower a pattern match: both operands as text, then the comparison the
 /// backend resolves for `operation`.
-fn compile_pattern_match<B, DB: DatabaseLike>(
+fn compile_pattern_match<B>(
     node: PatternMatch<'_>,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     out: &mut Compiling<B>,
     depth: usize,
 ) -> Result<(), CompileError>
@@ -1538,7 +1516,7 @@ where
     };
     for operand in [node.expr, node.pattern] {
         refuse_condition_operand(operand)?;
-        if !is_text_operand::<B, _>(operand, table_id, database) {
+        if !is_text_operand::<B>(operand, table_id, database) {
             return Err(CompileError::UnsupportedSql(format!(
                 "{} is served over a text column, a string or NULL",
                 node.keyword
@@ -1546,7 +1524,7 @@ where
         }
     }
     for operand in [node.expr, node.pattern] {
-        compile_expr_recursive::<B, _>(
+        compile_expr_recursive::<B>(
             operand,
             table_id,
             database,
@@ -1566,29 +1544,29 @@ where
 
 /// Whether `operand` is a text column, a string, a bound parameter or
 /// `NULL`, the operands PostgreSQL matches as text.
-fn is_text_operand<B: Backend, DB: DatabaseLike>(
+fn is_text_operand<B: Backend>(
     operand: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> bool {
     match value_column(operand) {
         Expr::Value(ValueWithSpan {
             value: SqlValue::SingleQuotedString(_) | SqlValue::Null | SqlValue::Placeholder(_),
             ..
         }) => true,
-        _ => column_scalar_of::<B, _>(operand, table_id, database)
+        _ => column_scalar_of::<B>(operand, table_id, database)
             .is_some_and(|kind| kind.family() == Some(ScalarFamily::String)),
     }
 }
 
 /// Refuse arithmetic over anything but a number, which PostgreSQL refuses.
-fn refuse_non_numeric_operand<B: Backend, DB: DatabaseLike>(
+fn refuse_non_numeric_operand<B: Backend>(
     operand: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     depth: usize,
 ) -> Result<(), CompileError> {
-    if is_numeric_operand::<B, _>(operand, table_id, database, depth) {
+    if is_numeric_operand::<B>(operand, table_id, database, depth) {
         Ok(())
     } else {
         Err(CompileError::UnsupportedSql(
@@ -1624,17 +1602,16 @@ fn refuse_null_arithmetic<B: Backend>(operands: &[&Expr]) -> Result<(), CompileE
 /// Refuse arithmetic whose operands carry two kinds, which PostgreSQL widens
 /// where the VM computes each kind with itself only, and `%` over anything
 /// but integers.
-fn refuse_mixed_arithmetic<B: Backend, DB: DatabaseLike>(
+fn refuse_mixed_arithmetic<B: Backend>(
     op: &BinaryOperator,
     left: &Expr,
     right: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     depth: usize,
 ) -> Result<(), CompileError> {
     let kind = |side: &Expr| {
-        nested_column_scalar_of::<B, _>(side, table_id, database, depth)
-            .and_then(|kind| kind.family())
+        nested_column_scalar_of::<B>(side, table_id, database, depth).and_then(|kind| kind.family())
     };
     let (left_kind, right_kind) = (kind(left), kind(right));
     // An integer beside a fractional literal, as in `i + 0.5`, is computed at
@@ -1681,10 +1658,10 @@ fn refuse_mixed_arithmetic<B: Backend, DB: DatabaseLike>(
 
 /// Whether `operand` is a numeric column or literal, a bound parameter,
 /// `NULL`, or arithmetic over those, which PostgreSQL reads as a number.
-fn is_numeric_operand<B: Backend, DB: DatabaseLike>(
+fn is_numeric_operand<B: Backend>(
     operand: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     depth: usize,
 ) -> bool {
     if depth >= shape::MAX_EXPR_DEPTH {
@@ -1699,7 +1676,7 @@ fn is_numeric_operand<B: Backend, DB: DatabaseLike>(
         | Expr::UnaryOp {
             op: UnaryOperator::Minus | UnaryOperator::Plus,
             expr: inner,
-        } => is_numeric_operand::<B, _>(inner, table_id, database, depth + 1),
+        } => is_numeric_operand::<B>(inner, table_id, database, depth + 1),
         Expr::BinaryOp {
             left,
             op:
@@ -1710,10 +1687,10 @@ fn is_numeric_operand<B: Backend, DB: DatabaseLike>(
                 | BinaryOperator::Modulo,
             right,
         } => {
-            is_numeric_operand::<B, _>(left, table_id, database, depth + 1)
-                && is_numeric_operand::<B, _>(right, table_id, database, depth + 1)
+            is_numeric_operand::<B>(left, table_id, database, depth + 1)
+                && is_numeric_operand::<B>(right, table_id, database, depth + 1)
         }
-        _ => column_scalar_of::<B, _>(operand, table_id, database).is_some_and(|kind| {
+        _ => column_scalar_of::<B>(operand, table_id, database).is_some_and(|kind| {
             matches!(
                 kind.family(),
                 Some(ScalarFamily::Int | ScalarFamily::Float | ScalarFamily::Decimal)
@@ -1755,10 +1732,10 @@ fn coalesce_refusal(reason: &str) -> CompileError {
 
 /// Compile a `COALESCE` whose column arguments share one declared type and
 /// collation and whose literals are written in that type's form.
-fn compile_coalesce<B, DB: DatabaseLike>(
+fn compile_coalesce<B>(
     expr: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     out: &mut Compiling<B>,
     depth: usize,
 ) -> Result<(), CompileError>
@@ -1774,10 +1751,9 @@ where
         match argument {
             Expr::Value(_) => {}
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
-                let column = resolve_column_ref::<B, _>(argument, table_id, database)
+                let column = resolve_column_ref::<B>(argument, table_id, database)
                     .ok_or_else(|| coalesce_refusal("an argument names no column of the table"))?;
-                let declared =
-                    crate::catalog::column_comparison::<B, _>(database, table_id, column);
+                let declared = crate::catalog::column_comparison::<B>(database, table_id, column);
                 match (&facts, declared) {
                     (_, None) => return Err(coalesce_refusal("an argument has no known type")),
                     (None, Some(declared)) => facts = Some((column, declared)),
@@ -1811,17 +1787,9 @@ where
             }
         }
     }
-    let target =
-        column_scalar_of::<B, _>(expr, table_id, database).unwrap_or_else(|| family.into());
+    let target = column_scalar_of::<B>(expr, table_id, database).unwrap_or_else(|| family.into());
     for argument in &arguments {
-        compile_expr_recursive::<B, _>(
-            argument,
-            table_id,
-            database,
-            out,
-            depth + 1,
-            target.into(),
-        )?;
+        compile_expr_recursive::<B>(argument, table_id, database, out, depth + 1, target.into())?;
     }
     let count = u16::try_from(arguments.len())
         .map_err(|_| coalesce_refusal("it has more arguments than a program counts"))?;
@@ -1830,11 +1798,11 @@ where
 }
 
 /// Refuse a literal beside a `COALESCE` written in another family's form.
-fn refuse_literal_foreign_to_coalesce<B: Backend, DB: DatabaseLike>(
+fn refuse_literal_foreign_to_coalesce<B: Backend>(
     left: &Expr,
     right: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Result<(), CompileError> {
     for (coalesced, other) in [(left, right), (right, left)] {
         if coalesce_arguments(coalesced).is_none() {
@@ -1843,7 +1811,7 @@ fn refuse_literal_foreign_to_coalesce<B: Backend, DB: DatabaseLike>(
         let Expr::Value(literal) = other else {
             continue;
         };
-        let family = resolve_column_ref::<B, _>(value_column(coalesced), table_id, database)
+        let family = resolve_column_ref::<B>(value_column(coalesced), table_id, database)
             .and_then(|column| crate::catalog::column_scalar_family(database, table_id, column));
         if !family.is_some_and(|family| native_literal(&literal.value, family)) {
             return Err(coalesce_refusal(
@@ -1915,12 +1883,12 @@ fn refuse_condition_operand(operand: &Expr) -> Result<(), CompileError> {
 /// Either can negate what it wraps, as `IS NOT TRUE` and `IS DISTINCT FROM
 /// true` do, which is the subtraction `NOT` over a term is refused for, and a
 /// term answers per subscriber rather than as one value.
-fn refuse_term_operand<B: SqlLiteralParse, DB: DatabaseLike>(
+fn refuse_term_operand<B: SqlLiteralParse>(
     operand: &Expr,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Result<(), CompileError> {
     if shape::contains_membership_subquery(operand)
-        || contains_lifted_caller::<B, _>(operand, database)
+        || contains_lifted_caller::<B>(operand, database)
     {
         return Err(CompileError::UnsupportedSql(
             "A membership subquery or a comparison to the caller under a truth test (IS TRUE, \
@@ -1937,20 +1905,20 @@ fn refuse_term_operand<B: SqlLiteralParse, DB: DatabaseLike>(
 ///
 /// The operand is a condition or a boolean column, any other operand being
 /// left to the engine.
-fn compile_truth_test<B, DB: DatabaseLike>(
+fn compile_truth_test<B>(
     condition: &Expr,
     value: Tri,
     negated: bool,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     out: &mut Compiling<B>,
     depth: usize,
 ) -> Result<(), CompileError>
 where
     B: Backend + SqlLiteralParse,
 {
-    refuse_term_operand::<B, _>(condition, database)?;
-    compile_expr_recursive::<B, _>(
+    refuse_term_operand::<B>(condition, database)?;
+    compile_expr_recursive::<B>(
         condition,
         table_id,
         database,
@@ -1959,14 +1927,14 @@ where
         ScalarFamily::Bool.into(),
     )?;
     if !out.out.last().is_some_and(instruction_is_tri_typed)
-        && !is_boolean_column::<B, _>(condition, table_id, database)
+        && !is_boolean_column::<B>(condition, table_id, database)
         && !is_folded_constant::<B>(condition)
     {
         return Err(CompileError::UnsupportedSql(
             "a truth test is served over a condition or a boolean column only".to_string(),
         ));
     }
-    ensure_condition::<B, _>(condition, table_id, database, out)?;
+    ensure_condition::<B>(condition, table_id, database, out)?;
     out.push(Instruction::IsTruth { value, negated });
     Ok(())
 }
@@ -1976,11 +1944,11 @@ where
 /// A condition is null exactly when it is unknown, so a null test of a
 /// condition is its unknown test. Only a value is tested by `IsNull`, which
 /// reads a value.
-fn compile_null_test<B, DB: DatabaseLike>(
+fn compile_null_test<B>(
     operand: &Expr,
     negated: bool,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     out: &mut Compiling<B>,
     depth: usize,
 ) -> Result<(), CompileError>
@@ -1993,7 +1961,7 @@ where
             B::typed_constant(operand, database)?.1,
         ));
     } else {
-        compile_expr_recursive::<B, _>(
+        compile_expr_recursive::<B>(
             operand,
             table_id,
             database,
@@ -2003,7 +1971,7 @@ where
         )?;
     }
     if out.out.last().is_some_and(instruction_is_tri_typed) {
-        refuse_term_operand::<B, _>(operand, database)?;
+        refuse_term_operand::<B>(operand, database)?;
         out.push(Instruction::IsTruth {
             value: Tri::Unknown,
             negated,
@@ -2020,28 +1988,28 @@ where
 
 /// Compile `IS NOT DISTINCT FROM`, negated for `IS DISTINCT FROM`, refusing
 /// the operand pairs `=` refuses.
-fn compile_null_safe_equality<B, DB: DatabaseLike>(
+fn compile_null_safe_equality<B>(
     (left, right): (&Expr, &Expr),
     negated: bool,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     out: &mut Compiling<B>,
     depth: usize,
 ) -> Result<(), CompileError>
 where
     B: Backend + SqlLiteralParse,
 {
-    refuse_term_operand::<B, _>(left, database)?;
-    refuse_term_operand::<B, _>(right, database)?;
+    refuse_term_operand::<B>(left, database)?;
+    refuse_term_operand::<B>(right, database)?;
     refuse_condition_operand(left)?;
     refuse_condition_operand(right)?;
-    refuse_literal_foreign_to_coalesce::<B, _>(left, right, table_id, database)?;
-    refuse_constant_beside_column::<B, _>(left, right, table_id, database)?;
-    refuse_constant_beside_column::<B, _>(right, left, table_id, database)?;
-    let target = comparison_target::<B, _>(left, right, table_id, database, depth)?;
+    refuse_literal_foreign_to_coalesce::<B>(left, right, table_id, database)?;
+    refuse_constant_beside_column::<B>(left, right, table_id, database)?;
+    refuse_constant_beside_column::<B>(right, left, table_id, database)?;
+    let target = comparison_target::<B>(left, right, table_id, database, depth)?;
     for (operand, other) in [(left, right), (right, left)] {
-        let beside = result_width::<B, _>(other, table_id, database, depth);
-        compile_expr_recursive::<B, _>(
+        let beside = result_width::<B>(other, table_id, database, depth);
+        compile_expr_recursive::<B>(
             operand,
             table_id,
             database,

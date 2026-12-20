@@ -8,7 +8,7 @@
 use crate::backend::{PgVersion, Postgres, ScalarFamily, Value};
 use crate::compile::shape::{plain_call_arguments, MAX_EXPR_DEPTH};
 use crate::CompileError;
-use sql_traits::prelude::DatabaseLike;
+use pg_diesel::PgDieselDatabase;
 use sql_traits::prelude::IdentifierCase;
 use sql_traits::structs::{CatalogType, ExpressionScope, SemanticProofs};
 use sql_values::postgres::{BuiltinType, PgValue};
@@ -95,7 +95,7 @@ impl Folded {
 
 /// What PostgreSQL 18 folds `constant` to, a typed constant reading the
 /// catalog of `database`.
-fn fold<DB: DatabaseLike>(constant: &Expr, database: &DB) -> Result<Folded, CompileError> {
+fn fold(constant: &Expr, database: &PgDieselDatabase) -> Result<Folded, CompileError> {
     let not_folded = |error: &dyn core::fmt::Display| {
         CompileError::UnsupportedSql(format!("the constant {constant} is not folded, {error}"))
     };
@@ -145,7 +145,7 @@ fn fold<DB: DatabaseLike>(constant: &Expr, database: &DB) -> Result<Folded, Comp
 
 /// Whether PostgreSQL 18 folds `constant`, an expression reading no column,
 /// to one value, to `NULL` or to an error, over the catalog of `database`.
-pub(crate) fn folds<DB: DatabaseLike>(constant: &Expr, database: &DB) -> bool {
+pub(crate) fn folds(constant: &Expr, database: &PgDieselDatabase) -> bool {
     !matches!(
         fold(constant, database),
         Err(CompileError::UnsupportedSql(_))
@@ -216,9 +216,9 @@ fn carried<V: PgVersion + 'static>(
 }
 
 /// [`crate::literals::SqlLiteralParse::typed_constant`] for PostgreSQL.
-pub(super) fn postgres<V: PgVersion + 'static, DB: DatabaseLike>(
+pub(super) fn postgres<V: PgVersion + 'static>(
     constant: &Expr,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Result<super::TypedConstant<Postgres<V>>, CompileError> {
     let folded = fold(constant, database)?;
     let family = compared_family(constant, folded.data_type)?;
@@ -226,9 +226,9 @@ pub(super) fn postgres<V: PgVersion + 'static, DB: DatabaseLike>(
 }
 
 /// [`crate::literals::SqlLiteralParse::constant_elements`] for PostgreSQL.
-pub(super) fn postgres_elements<V: PgVersion + 'static, DB: DatabaseLike>(
+pub(super) fn postgres_elements<V: PgVersion + 'static>(
     constant: &Expr,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Result<super::ConstantElements<Postgres<V>>, CompileError> {
     let folded = fold(constant, database)?;
     let (Some(element), None | Some(PgValue::Array(_))) = (&folded.element, folded.value()) else {
@@ -267,13 +267,12 @@ mod tests {
     /// Compile `condition` over `t` of `ddl` for PostgreSQL.
     fn compile_over(ddl: &str, condition: &str) -> Result<crate::Compiled<Postgres>, CompileError> {
         let database = crate::testdb::database(ddl);
-        let table =
-            crate::catalog::table_id::<Postgres, _>(&database, "t").expect("t is cataloged");
+        let table = crate::catalog::table_id::<Postgres>(&database, "t").expect("t is cataloged");
         let condition = sqlparser::parser::Parser::new(&PostgreSqlDialect {})
             .try_with_sql(condition)
             .and_then(|mut parser| parser.parse_expr())
             .expect("the condition parses");
-        crate::compile::<Postgres, _>(&condition, table, &database, &PostgreSqlDialect {})
+        crate::compile::<Postgres>(&condition, table, &database, &PostgreSqlDialect {})
     }
 
     /// Compile `condition` over `t` for PostgreSQL.

@@ -4,7 +4,7 @@
 //! a caller applies to its own statement, so the rule is stated once here.
 
 use crate::{catalog, CompileError};
-use sql_traits::prelude::DatabaseLike;
+use pg_diesel::PgDieselDatabase;
 use sql_traits::{structs::TargetName, utils::identifier_resolution::identifiers_match};
 use sqlparser::ast::{
     BinaryOperator, CastKind, Distinct, Expr, Fetch, ForClause, FormatClause, Function,
@@ -803,12 +803,12 @@ const fn qualified_parts(expr: &Expr) -> Option<(Option<&Ident>, &Ident)> {
 }
 
 /// The column a written reference names, quoting kept.
-pub fn written_column<B: crate::backend::Backend, DB: DatabaseLike>(
-    database: &DB,
+pub fn written_column<B: crate::backend::Backend>(
+    database: &PgDieselDatabase,
     table_id: crate::TableId,
     column: &Ident,
 ) -> Option<crate::ColumnId> {
-    catalog::column_id_for_name::<B, _>(
+    catalog::column_id_for_name::<B>(
         database,
         table_id,
         &column.value,
@@ -854,10 +854,10 @@ pub fn written_name_part(ident: &Ident) -> TargetName<'_> {
     reason = "one pass classifies every conjunct against resolvers that close over the \
               subquery's alias, and splitting it would hand the closures around"
 )]
-pub fn membership_exists_parts<'a, B: crate::backend::Backend, DB: DatabaseLike>(
+pub fn membership_exists_parts<'a, B: crate::backend::Backend>(
     query: &'a Query,
     table_id: crate::TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Result<ExistsParts<'a>, CompileError> {
     let (select, member_name) =
         single_table_select(&query.body, &QueryClauses::of(query), Grouping::Refused)?;
@@ -875,7 +875,7 @@ pub fn membership_exists_parts<'a, B: crate::backend::Backend, DB: DatabaseLike>
     }
     let member_target = written_table_name(member_name)
         .ok_or_else(|| exists_refusal("names its membership table in a form SubQL cannot read"))?;
-    let member_table = catalog::table_id_for_name::<B, _>(database, member_target)
+    let member_table = catalog::table_id_for_name::<B>(database, member_target)
         .ok_or_else(|| exists_refusal("reads a membership table the catalog does not know"))?;
     let alias = match &select.from[0].relation {
         TableFactor::Table { alias, .. } => alias.as_ref().map(|alias| alias.name.value.as_str()),
@@ -906,7 +906,7 @@ pub fn membership_exists_parts<'a, B: crate::backend::Backend, DB: DatabaseLike>
                     qualifier.quote_style.is_some(),
                 )
             })
-            || catalog::table_id_for_name::<B, _>(database, written_name_part(qualifier))
+            || catalog::table_id_for_name::<B>(database, written_name_part(qualifier))
                 == Some(member_table)
     };
     let member_column = |expr: &Expr| -> Option<crate::ColumnId> {
@@ -914,18 +914,18 @@ pub fn membership_exists_parts<'a, B: crate::backend::Backend, DB: DatabaseLike>
         if qualifier.is_some_and(|qualifier| !is_member_qualifier(qualifier)) {
             return None;
         }
-        written_column::<B, _>(database, member_table, column)
+        written_column::<B>(database, member_table, column)
     };
     let subscribed_column = |expr: &Expr| -> Option<crate::ColumnId> {
         let (qualifier, column) = qualified_parts(expr)?;
         let qualifier = qualifier?;
         if is_member_qualifier(qualifier)
-            || catalog::table_id_for_name::<B, _>(database, written_name_part(qualifier))
+            || catalog::table_id_for_name::<B>(database, written_name_part(qualifier))
                 != Some(table_id)
         {
             return None;
         }
-        written_column::<B, _>(database, table_id, column)
+        written_column::<B>(database, table_id, column)
     };
     let make_pair = |member: &'a Expr, subscribed: &'a Expr| -> Option<ExistsPair<'a>> {
         let inner = member_column(member)?;
@@ -1002,12 +1002,12 @@ pub fn membership_exists_parts<'a, B: crate::backend::Backend, DB: DatabaseLike>
 }
 
 /// The compared columns of a bounded membership `EXISTS`, in written order.
-pub(super) fn check_membership_exists_bound<B: crate::backend::Backend, DB: DatabaseLike>(
+pub(super) fn check_membership_exists_bound<B: crate::backend::Backend>(
     query: &Query,
     table_id: crate::TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
 ) -> Result<Vec<crate::ColumnId>, CompileError> {
-    Ok(membership_exists_parts::<B, _>(query, table_id, database)?
+    Ok(membership_exists_parts::<B>(query, table_id, database)?
         .pairs
         .into_iter()
         .map(|pair| pair.outer)
@@ -1054,15 +1054,15 @@ mod membership_naming_tests {
     /// quoted spelling, and the dot belongs to the name.
     #[test]
     fn a_membership_table_named_with_a_dot_resolves() {
-        let db = crate::testdb::database(DDL);
-        let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
+        let db = crate::testdb::database_in(DDL, &["public", "app"]);
+        let docs = catalog::table_id::<crate::backend::Postgres>(&db, "docs").unwrap();
         let subquery = exists_subquery(
             r#"SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM "my.shares" s
                WHERE s.doc_id = docs.id
                  AND s.viewer = current_setting('app.user_id', true))"#,
         );
 
-        let parts = membership_exists_parts::<crate::backend::Postgres, _>(&subquery, docs, &db)
+        let parts = membership_exists_parts::<crate::backend::Postgres>(&subquery, docs, &db)
             .expect("the catalog knows a table named `my.shares`");
         assert_eq!(parts.pairs.len(), 1);
     }
@@ -1070,15 +1070,15 @@ mod membership_naming_tests {
     /// A qualified, quoted membership table is named by both its parts.
     #[test]
     fn a_qualified_quoted_membership_table_resolves() {
-        let db = crate::testdb::database(DDL);
-        let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
+        let db = crate::testdb::database_in(DDL, &["public", "app"]);
+        let docs = catalog::table_id::<crate::backend::Postgres>(&db, "docs").unwrap();
         let subquery = exists_subquery(
             r#"SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM app."Shares" s
                WHERE s.doc_id = docs.id
                  AND s.viewer = current_setting('app.user_id', true))"#,
         );
 
-        let parts = membership_exists_parts::<crate::backend::Postgres, _>(&subquery, docs, &db)
+        let parts = membership_exists_parts::<crate::backend::Postgres>(&subquery, docs, &db)
             .expect("the catalog knows `app.\"Shares\"`");
         assert_eq!(parts.pairs.len(), 1);
     }
@@ -1087,15 +1087,15 @@ mod membership_naming_tests {
     /// verbatim as the seed's WHERE, and a call nesting a column is not.
     #[test]
     fn a_set_valued_caller_conjunct_is_the_caller_conjunct() {
-        let db = crate::testdb::database(DDL);
-        let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
+        let db = crate::testdb::database_in(DDL, &["public", "app"]);
+        let docs = catalog::table_id::<crate::backend::Postgres>(&db, "docs").unwrap();
         let subquery = exists_subquery(
             r#"SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM "my.shares" s
                WHERE s.doc_id = docs.id
                  AND s.viewer = ANY(string_to_array(current_setting('app.subjects', true), ',')))"#,
         );
 
-        let parts = membership_exists_parts::<crate::backend::Postgres, _>(&subquery, docs, &db)
+        let parts = membership_exists_parts::<crate::backend::Postgres>(&subquery, docs, &db)
             .expect("the set spelling names the caller");
         assert_eq!(parts.pairs.len(), 1);
         assert_eq!(parts.subject.to_string(), "s.viewer");
@@ -1109,8 +1109,7 @@ mod membership_naming_tests {
                WHERE s.doc_id = docs.id
                  AND s.viewer = ANY(string_to_array(s.grants, ',')))"#,
         );
-        let Err(error) =
-            membership_exists_parts::<crate::backend::Postgres, _>(&subquery, docs, &db)
+        let Err(error) = membership_exists_parts::<crate::backend::Postgres>(&subquery, docs, &db)
         else {
             panic!("a call reading a column is not the caller");
         };
@@ -1123,8 +1122,8 @@ mod membership_naming_tests {
     /// rows is refused, since the seed read projects one subject column.
     #[test]
     fn a_row_valued_caller_conjunct_is_refused() {
-        let db = crate::testdb::database(DDL);
-        let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
+        let db = crate::testdb::database_in(DDL, &["public", "app"]);
+        let docs = catalog::table_id::<crate::backend::Postgres>(&db, "docs").unwrap();
         let subquery = exists_subquery(
             r#"SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM "my.shares" s
                WHERE s.doc_id = docs.id
@@ -1133,7 +1132,7 @@ mod membership_naming_tests {
                          AS link(viewer text, doc_id int)))"#,
         );
 
-        let refused = membership_exists_parts::<crate::backend::Postgres, _>(&subquery, docs, &db);
+        let refused = membership_exists_parts::<crate::backend::Postgres>(&subquery, docs, &db);
         assert!(
             refused.as_ref().is_err_and(|error| error
                 .to_string()
@@ -1151,16 +1150,15 @@ mod membership_naming_tests {
     /// asked for another one's.
     #[test]
     fn a_three_part_membership_name_is_refused() {
-        let db = crate::testdb::database(DDL);
-        let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
+        let db = crate::testdb::database_in(DDL, &["public", "app"]);
+        let docs = catalog::table_id::<crate::backend::Postgres>(&db, "docs").unwrap();
         let subquery = exists_subquery(
             r#"SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM other.app."Shares" s
                WHERE s.doc_id = docs.id
                  AND s.viewer = current_setting('app.user_id', true))"#,
         );
 
-        let Err(error) =
-            membership_exists_parts::<crate::backend::Postgres, _>(&subquery, docs, &db)
+        let Err(error) = membership_exists_parts::<crate::backend::Postgres>(&subquery, docs, &db)
         else {
             panic!("a database-qualified name names nothing this catalog holds");
         };
@@ -1175,15 +1173,15 @@ mod membership_naming_tests {
     /// rather than by an alias, still classifies the pair's two sides.
     #[test]
     fn a_written_membership_qualifier_names_the_membership_side() {
-        let db = crate::testdb::database(DDL);
-        let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
+        let db = crate::testdb::database_in(DDL, &["public", "app"]);
+        let docs = catalog::table_id::<crate::backend::Postgres>(&db, "docs").unwrap();
         let subquery = exists_subquery(
             r#"SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM app."Shares"
                WHERE "Shares".doc_id = docs.id
                  AND "Shares".viewer = current_setting('app.user_id', true))"#,
         );
 
-        let parts = membership_exists_parts::<crate::backend::Postgres, _>(&subquery, docs, &db)
+        let parts = membership_exists_parts::<crate::backend::Postgres>(&subquery, docs, &db)
             .expect("the qualifier names the membership table");
         assert_eq!(parts.pairs.len(), 1);
     }
@@ -1197,15 +1195,15 @@ mod membership_naming_tests {
     /// the change that started comparing written names.
     #[test]
     fn an_alias_hides_the_membership_relation_name() {
-        let db = crate::testdb::database(DDL);
-        let shares = catalog::table_id::<crate::backend::Postgres, _>(&db, r#""Shares""#).unwrap();
+        let db = crate::testdb::database_in(DDL, &["public", "app"]);
+        let shares = catalog::table_id::<crate::backend::Postgres>(&db, r#""Shares""#).unwrap();
         let subquery = exists_subquery(
             r#"SELECT * FROM "Shares" WHERE EXISTS (SELECT 1 FROM app."Shares" s
                WHERE s.doc_id = "Shares".id
                  AND s.viewer = current_setting('app.user_id', true))"#,
         );
 
-        let parts = membership_exists_parts::<crate::backend::Postgres, _>(&subquery, shares, &db)
+        let parts = membership_exists_parts::<crate::backend::Postgres>(&subquery, shares, &db)
             .expect("the alias names the membership side, the written name the subscribed one");
         assert_eq!(parts.pairs.len(), 1);
     }
@@ -1218,12 +1216,12 @@ mod membership_naming_tests {
     /// the quoting the filter wrote to name either of them.
     #[test]
     fn a_quoted_column_names_the_column_stored_quoted() {
-        let db = crate::testdb::database(DDL);
-        let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
+        let db = crate::testdb::database_in(DDL, &["public", "app"]);
+        let docs = catalog::table_id::<crate::backend::Postgres>(&db, "docs").unwrap();
         let quoted_owner =
-            catalog::column_id::<crate::backend::Postgres, _>(&db, docs, r#""Owner""#).unwrap();
+            catalog::column_id::<crate::backend::Postgres>(&db, docs, r#""Owner""#).unwrap();
         let bare_owner =
-            catalog::column_id::<crate::backend::Postgres, _>(&db, docs, "owner").unwrap();
+            catalog::column_id::<crate::backend::Postgres>(&db, docs, "owner").unwrap();
         assert_ne!(quoted_owner, bare_owner);
 
         for (written, expected) in [(r#""Owner""#, quoted_owner), ("owner", bare_owner)] {
@@ -1233,9 +1231,8 @@ mod membership_naming_tests {
                      AND s.viewer = current_setting('app.user_id', true))"#
             ));
 
-            let parts =
-                membership_exists_parts::<crate::backend::Postgres, _>(&subquery, docs, &db)
-                    .expect("the subscribed column is named as written");
+            let parts = membership_exists_parts::<crate::backend::Postgres>(&subquery, docs, &db)
+                .expect("the subscribed column is named as written");
             let [pair] = parts.pairs.as_slice() else {
                 panic!("one pair");
             };
@@ -1247,19 +1244,18 @@ mod membership_naming_tests {
     /// quoted spelling, the same way its table is.
     #[test]
     fn a_membership_column_named_with_a_dot_resolves() {
-        let db = crate::testdb::database(DDL);
-        let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
-        let shares =
-            catalog::table_id::<crate::backend::Postgres, _>(&db, r#"app."Shares""#).unwrap();
+        let db = crate::testdb::database_in(DDL, &["public", "app"]);
+        let docs = catalog::table_id::<crate::backend::Postgres>(&db, "docs").unwrap();
+        let shares = catalog::table_id::<crate::backend::Postgres>(&db, r#"app."Shares""#).unwrap();
         let dotted =
-            catalog::column_id::<crate::backend::Postgres, _>(&db, shares, r#""Doc.Id""#).unwrap();
+            catalog::column_id::<crate::backend::Postgres>(&db, shares, r#""Doc.Id""#).unwrap();
         let subquery = exists_subquery(
             r#"SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM app."Shares" s
                WHERE s."Doc.Id" = docs.id
                  AND s.viewer = current_setting('app.user_id', true))"#,
         );
 
-        let parts = membership_exists_parts::<crate::backend::Postgres, _>(&subquery, docs, &db)
+        let parts = membership_exists_parts::<crate::backend::Postgres>(&subquery, docs, &db)
             .expect("the membership column is named as written");
         let [pair] = parts.pairs.as_slice() else {
             panic!("one pair");

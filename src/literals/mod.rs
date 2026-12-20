@@ -12,7 +12,7 @@ pub mod typed_constant;
 use crate::backend::{Backend, CustomScalars, Value, ValueKind, ValueKindOf};
 use crate::CompileError;
 use parse_helpers::err_shape;
-use sql_traits::prelude::DatabaseLike;
+use pg_diesel::PgDieselDatabase;
 use sqlparser::ast::Value as SqlValue;
 use std::format;
 use std::vec::Vec;
@@ -96,9 +96,9 @@ pub trait SqlLiteralParse: Backend + Sized {
     /// [`CompileError::ConstantRaises`] with the SQLSTATE the engine raises
     /// folding it, and [`CompileError::UnsupportedSql`] for a constant this
     /// backend does not fold, which by default is every one.
-    fn typed_constant<DB: DatabaseLike>(
+    fn typed_constant(
         constant: &sqlparser::ast::Expr,
-        database: &DB,
+        database: &PgDieselDatabase,
     ) -> Result<TypedConstant<Self>, CompileError> {
         let _ = database;
         Err(CompileError::UnsupportedSql(format!(
@@ -113,9 +113,9 @@ pub trait SqlLiteralParse: Backend + Sized {
     /// # Errors
     ///
     /// As [`SqlLiteralParse::typed_constant`].
-    fn constant_elements<DB: DatabaseLike>(
+    fn constant_elements(
         constant: &sqlparser::ast::Expr,
-        database: &DB,
+        database: &PgDieselDatabase,
     ) -> Result<ConstantElements<Self>, CompileError> {
         let _ = database;
         Err(CompileError::UnsupportedSql(format!(
@@ -126,7 +126,7 @@ pub trait SqlLiteralParse: Backend + Sized {
     /// Whether `constant`, an expression reading no column, folds to one
     /// value, to `NULL` or to an error, which makes it a constant rather
     /// than a reading of the session.
-    fn folds_constant<DB: DatabaseLike>(constant: &sqlparser::ast::Expr, database: &DB) -> bool {
+    fn folds_constant(constant: &sqlparser::ast::Expr, database: &PgDieselDatabase) -> bool {
         let _ = (constant, database);
         false
     }

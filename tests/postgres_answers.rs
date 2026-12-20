@@ -2,15 +2,19 @@
 //! read from the text PostgreSQL prints for its cells.
 //!
 //! `recorded_answers_are_postgresql_answers` asks PostgreSQL itself for every
-//! answer recorded here, against the server at `SQL_PREDICATE_VM_POSTGRES_URL`.
+//! answer recorded here.
 
+use diesel::connection::SimpleConnection;
+use diesel::RunQueryDsl;
+use pg_diesel::test_support::{Lease, Pool, TestDatabase};
+use pg_diesel::PgDieselDatabase;
 use sql_predicate_vm::backend::pg_text::cell_value;
 use sql_predicate_vm::backend::{Postgres, Value};
 use sql_predicate_vm::vm::refusal::EvaluationRefusal;
 use sql_predicate_vm::{catalog, compile, CompileError, Tri, Vm, VmError};
-use sql_traits::structs::ParserDB;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
+use std::sync::LazyLock;
 
 /// The enumerated type column `e` declares, its labels in declaration order.
 const MOOD: &str = "mood AS ENUM ('sad', 'ok', 'happy')";
@@ -848,37 +852,47 @@ const REFUSED: &[Case] = &[
     case("s LIKE 'a' ESCAPE 'ab'", &[("s", "a")], Raises("22025")),
 ];
 
-fn database() -> ParserDB {
+static POOL: LazyLock<Pool> =
+    LazyLock::new(|| Pool::from_env(std::env::temp_dir()).expect("the test pool configures"));
+
+/// A fresh database on `lease` holding table `t`.
+fn table_t(lease: &Lease) -> TestDatabase<'_> {
     let columns = COLUMNS
         .iter()
         .map(|(name, declared)| format!("{name} {declared}"))
         .collect::<Vec<_>>()
         .join(", ");
-    ParserDB::parse(
-        &PostgreSqlDialect {},
-        &format!("CREATE TYPE {MOOD}; CREATE TABLE t ({columns});"),
-    )
-    .expect("the table parses")
+    let database = lease.create_database().expect("the database is created");
+    database
+        .apply(&format!("CREATE TYPE {MOOD}; CREATE TABLE t ({columns});"))
+        .expect("table t is created");
+    database
+}
+
+/// The catalog of a fresh database holding table `t`.
+fn database() -> PgDieselDatabase {
+    let lease = POOL.lease().expect("a cluster comes free");
+    table_t(&lease).read(["public"]).expect("the catalog reads")
 }
 
 fn compiled(
     condition: &str,
-    database: &ParserDB,
+    database: &PgDieselDatabase,
 ) -> Result<sql_predicate_vm::Compiled<Postgres>, CompileError> {
-    let table = catalog::table_id::<Postgres, _>(database, "t").expect("table t");
+    let table = catalog::table_id::<Postgres>(database, "t").expect("table t");
     let expression = Parser::new(&PostgreSqlDialect {})
         .try_with_sql(condition)
         .and_then(|mut parser| parser.parse_expr())
         .expect("the condition parses");
-    compile::<Postgres, _>(&expression, table, database, &PostgreSqlDialect {})
+    compile::<Postgres>(&expression, table, database, &PostgreSqlDialect {})
 }
 
-fn row(case: &Case, database: &ParserDB) -> Vec<Value<Postgres>> {
-    let table = catalog::table_id::<Postgres, _>(database, "t").expect("table t");
+fn row(case: &Case, database: &PgDieselDatabase) -> Vec<Value<Postgres>> {
+    let table = catalog::table_id::<Postgres>(database, "t").expect("table t");
     let mut row = vec![Value::Null; COLUMNS.len()];
     for (name, text) in case.cells {
-        let column = catalog::column_id::<Postgres, _>(database, table, name).expect("a column");
-        let declared = catalog::column_scalar_kind::<Postgres, _>(database, table, column)
+        let column = catalog::column_id::<Postgres>(database, table, name).expect("a column");
+        let declared = catalog::column_scalar_kind::<Postgres>(database, table, column)
             .and_then(|kind| kind.declared_type())
             .expect("a builtin column");
         row[usize::from(column)] =
@@ -904,7 +918,7 @@ fn sqlstate(refusal: EvaluationRefusal) -> &'static str {
 /// What the VM answers for `case`, or the error compiling its condition.
 fn vm_answer(
     case: &Case,
-    database: &ParserDB,
+    database: &PgDieselDatabase,
     vm: &mut Vm<Postgres>,
 ) -> Result<Answer, CompileError> {
     let compiled = compiled(case.condition, database)?;
@@ -977,8 +991,8 @@ const LINK_ROWS: &str = "jsonb_to_recordset(current_setting('app.link_ids', true
 #[test]
 fn a_comparison_with_a_set_of_rows_is_one_caller_term() {
     let database = database();
-    let table = catalog::table_id::<Postgres, _>(&database, "t").expect("table t");
-    let column = |name| catalog::column_id::<Postgres, _>(&database, table, name).expect(name);
+    let table = catalog::table_id::<Postgres>(&database, "t").expect("table t");
+    let column = |name| catalog::column_id::<Postgres>(&database, table, name).expect(name);
     for (condition, columns) in [
         (
             format!("(u, i) IN (SELECT link.namespace_id, link.id FROM {LINK_ROWS})"),
@@ -1190,10 +1204,10 @@ fn a_jsonb_group_key_groups_as_postgresql_groups() {
     use sql_values::postgres::PgJsonb;
 
     let database = database();
-    let table = catalog::table_id::<Postgres, _>(&database, "t").expect("table t");
-    let column = catalog::column_id::<Postgres, _>(&database, table, "j").expect("column j");
+    let table = catalog::table_id::<Postgres>(&database, "t").expect("table t");
+    let column = catalog::column_id::<Postgres>(&database, table, "j").expect("column j");
     let facts =
-        catalog::column_comparison::<Postgres, _>(&database, table, column).expect("jsonb facts");
+        catalog::column_comparison::<Postgres>(&database, table, column).expect("jsonb facts");
     let encoder = <Postgres as Backend>::group_key_encoder(vec![facts]).expect("jsonb groups");
     let key = |text: &str| {
         let document = PgJsonb::parse(text).expect("jsonb");
@@ -1210,18 +1224,17 @@ fn a_jsonb_group_key_groups_as_postgresql_groups() {
 #[test]
 fn an_array_column_reads_its_innermost_element_kind() {
     let database = database();
-    let table = catalog::table_id::<Postgres, _>(&database, "t").expect("table t");
-    let column =
-        |name| catalog::column_id::<Postgres, _>(&database, table, name).expect("a column");
+    let table = catalog::table_id::<Postgres>(&database, "t").expect("table t");
+    let column = |name| catalog::column_id::<Postgres>(&database, table, name).expect("a column");
     assert_eq!(
-        catalog::column_array_element_kind::<Postgres, _>(&database, table, column("a")),
-        catalog::column_scalar_kind::<Postgres, _>(&database, table, column("b")),
+        catalog::column_array_element_kind::<Postgres>(&database, table, column("a")),
+        catalog::column_scalar_kind::<Postgres>(&database, table, column("b")),
     );
     assert!(
-        catalog::column_array_element_kind::<Postgres, _>(&database, table, column("a")).is_some()
+        catalog::column_array_element_kind::<Postgres>(&database, table, column("a")).is_some()
     );
     assert_eq!(
-        catalog::column_array_element_kind::<Postgres, _>(&database, table, column("b")),
+        catalog::column_array_element_kind::<Postgres>(&database, table, column("b")),
         None
     );
 }
@@ -1266,71 +1279,78 @@ fn caller_terms_take_their_slots_whichever_order_they_are_written() {
     );
 }
 
-/// Each recorded answer is what PostgreSQL answers, asked of the server at
-/// `SQL_PREDICATE_VM_POSTGRES_URL`.
+#[diesel::declare_sql_function]
+extern "SQL" {
+    /// The text `condition` answers over the one row of `t` holding `cells`
+    /// in `names`, or `raises` and the SQLSTATE it raises.
+    #[sql_name = "pg_temp.answer"]
+    fn answer(
+        names: diesel::sql_types::Array<diesel::sql_types::Text>,
+        cells: diesel::sql_types::Array<diesel::sql_types::Text>,
+        condition: diesel::sql_types::Text,
+    ) -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
+}
+
+/// The body of `pg_temp.answer`.
+const ANSWER: &str = "CREATE FUNCTION pg_temp.answer(names text[], cells text[], condition text)
+    RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE
+        columns text;
+        literals text;
+        result text;
+    BEGIN
+        DELETE FROM t;
+        SELECT string_agg(quote_ident(name), ', '), string_agg(quote_literal(cell), ', ')
+            INTO columns, literals
+            FROM unnest(names, cells) AS pair(name, cell);
+        IF columns IS NULL THEN
+            INSERT INTO t DEFAULT VALUES;
+        ELSE
+            EXECUTE format('INSERT INTO t (%s) VALUES (%s)', columns, literals);
+        END IF;
+        BEGIN
+            EXECUTE format('SELECT (%s)::text FROM t', condition) INTO result;
+        EXCEPTION WHEN OTHERS THEN
+            RETURN 'raises ' || SQLSTATE;
+        END;
+        RETURN result;
+    END
+    $$;";
+
+/// Each recorded answer is what PostgreSQL 18 answers.
 #[test]
-#[ignore = "reads PostgreSQL 18 at SQL_PREDICATE_VM_POSTGRES_URL"]
 fn recorded_answers_are_postgresql_answers() {
-    let url = std::env::var("SQL_PREDICATE_VM_POSTGRES_URL")
-        .expect("SQL_PREDICATE_VM_POSTGRES_URL names a PostgreSQL 18 server");
-    let mut client = postgres::Client::connect(&url, postgres::NoTls).expect("connects");
-    let server: String = client
-        .query_one("SHOW server_version_num", &[])
-        .expect("a version")
-        .get(0);
-    assert!(server.starts_with("18"), "PostgreSQL {server}");
-    let columns = COLUMNS
-        .iter()
-        .map(|(name, declared)| format!("{name} {declared}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    client
-        .batch_execute(&format!(
-            "SET TimeZone = 'UTC'; CREATE TYPE pg_temp.{MOOD}; CREATE TEMP TABLE t ({columns});"
-        ))
-        .expect("the table is created");
+    let lease = POOL.lease().expect("a cluster comes free");
+    let database = table_t(&lease);
+    let mut connection = database.connect().expect("connects");
+    connection
+        .batch_execute(&format!("SET TimeZone = 'UTC'; {ANSWER}"))
+        .expect("the session is prepared");
     let wrong = CASES
         .iter()
         .chain(ROUTED)
         .chain(RAISING)
         .chain(REFUSED)
         .filter_map(|case| {
-            let mut transaction = client.transaction().expect("a transaction");
-            let (names, texts): (Vec<_>, Vec<_>) = case
-                .cells
-                .iter()
-                .map(|(name, text)| (*name, format!("'{}'", text.replace('\'', "''"))))
-                .unzip();
-            let insert = if names.is_empty() {
-                "INSERT INTO t DEFAULT VALUES".to_string()
-            } else {
-                format!(
-                    "INSERT INTO t ({}) VALUES ({})",
-                    names.join(", "),
-                    texts.join(", ")
-                )
+            let (names, cells): (Vec<_>, Vec<_>) = case.cells.iter().copied().unzip();
+            let printed = diesel::select(answer(names, cells, case.condition))
+                .get_result::<Option<String>>(&mut connection)
+                .expect("the answer is read");
+            let asked = match printed.as_deref() {
+                Some("true") => Ok(True),
+                Some("false") => Ok(False),
+                None => Ok(Null),
+                Some(other) => Err(other
+                    .strip_prefix("raises ")
+                    .unwrap_or_else(|| panic!("{}: {other}", case.condition))
+                    .to_string()),
             };
-            transaction
-                .batch_execute(&insert)
-                .expect("the row is inserted");
-            let answer = match transaction
-                .query_one(&format!("SELECT ({})::text FROM t", case.condition), &[])
-            {
-                Ok(row) => match row.get::<_, Option<&str>>(0) {
-                    Some("true") => Ok(True),
-                    Some("false") => Ok(False),
-                    None => Ok(Null),
-                    Some(other) => panic!("{}: {other}", case.condition),
-                },
-                Err(error) => Err(error.code().expect("a database error").code().to_string()),
-            };
-            transaction.rollback().expect("rolls back");
             let recorded = match case.answer {
                 Raises(code) => Err(code.to_string()),
                 other => Ok(other),
             };
-            (answer != recorded)
-                .then(|| format!("{} over {:?}: {answer:?}", case.condition, case.cells))
+            (asked != recorded)
+                .then(|| format!("{} over {:?}: {asked:?}", case.condition, case.cells))
         })
         .collect::<Vec<_>>();
     assert!(

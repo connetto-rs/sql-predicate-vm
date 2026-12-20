@@ -196,11 +196,11 @@ mod comparison_descriptor_tests {
 
     fn comparison(ddl: &str, column: &str) -> ColumnComparisonOf<Postgres> {
         let db = crate::testdb::database(ddl);
-        let table = crate::catalog::table_id::<crate::backend::Postgres, _>(&db, "t")
-            .expect("t is cataloged");
+        let table =
+            crate::catalog::table_id::<crate::backend::Postgres>(&db, "t").expect("t is cataloged");
         let column_id =
-            crate::catalog::column_id::<Postgres, _>(&db, table, column).expect("the column");
-        crate::catalog::column_comparison::<Postgres, _>(&db, table, column_id)
+            crate::catalog::column_id::<Postgres>(&db, table, column).expect("the column");
+        crate::catalog::column_comparison::<Postgres>(&db, table, column_id)
             .expect("the column classifies")
     }
 
