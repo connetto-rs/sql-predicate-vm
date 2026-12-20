@@ -77,8 +77,8 @@ mod tests {
         date_from_pg, parse_date, parse_time, parse_timestamp, parse_timestamp_tz,
         timestamp_from_pg, timestamp_tz_from_pg,
     };
-    use alloc::string::ToString;
     use sql_values::postgres::{PgDate, PgTimestamp, PgTimestampTz};
+    use std::string::ToString;
 
     #[test]
     fn a_value_reads_as_postgresql_reads_it() {

@@ -1,17 +1,15 @@
 #![allow(clippy::match_same_arms)]
-//! The SQL engines a program is compiled for and the values it reads.
+//! PostgreSQL, the engine a program is compiled for, and the values it reads.
 //!
-//! [`Backend`] names one SQL database (PostgreSQL, MySQL, SQLite). Each impl
-//! declares:
+//! [`Backend`] declares:
 //!
-//! * The [`sqlparser::dialect::Dialect`] SQL text for that database is parsed
-//!   with.
+//! * The [`sqlparser::dialect::Dialect`] SQL text is parsed with.
 //! * A Rust type per SQL scalar (`Bool`, `Int`, `Float`, `String`, `Bytes`,
 //!   `Uuid`, `Timestamp`, `TimestampTz`, `Date`, `Time`, `Decimal`, `Json`,
-//!   `Jsonb`), spelling out how a value of that engine is carried.
-//! * How that engine compares, orders, widens and computes over them.
+//!   `Jsonb`), spelling out how a value is carried.
+//! * How PostgreSQL compares, orders, widens and computes over them.
 //!
-//! Concrete markers: [`Postgres`], [`MySql`], [`SQLite`].
+//! [`Postgres`] implements it once per PostgreSQL major.
 //!
 //! Cell state is three-valued through [`Value`]: [`Value::Missing`] for a
 //! cell the row did not carry, [`Value::Null`] for SQL NULL, and a typed
@@ -28,24 +26,18 @@ mod scalar_value;
 mod scalars_and_backend;
 mod shipped;
 
-pub use crate::value_cmp::cross_kind_numeric_ordering;
 pub use interval::Interval;
 pub(crate) use scalar_value::jsonb_payloads_equal;
 pub use scalar_value::{
-    at_float4, declared_int_width, declared_type_of, declares_fixed_width_text, single_column_rule,
-    widen_i64_to_f64, Carried, ColumnCollation, ColumnComparison, ColumnComparisonOf,
-    ComparisonContext, CustomScalars, DeclaredType, DivisionPrecisionIncrement, DivisionRule,
-    FloatOrder, FloatSumOverflow, FloatWidth, GroupKeyEncoder, IntWidth, MeanRule,
-    MySqlCollationPadding, NamedColumnCollation, NoCustom, NoCustomScalars, NullSafeEquality,
-    NumericWidening, NumericWidth, ScalarFamily, ScalarKind, ScalarKindOf, SumRule, TextCase,
-    TextOperation, TextResolution, TextRule, TextWidth, TrailingSpaces, Value, ValueKind,
-    ValueKindOf, VarianceSeed,
+    at_float4, declared_int_width, declared_type_of, declares_fixed_width_text, float_order,
+    single_column_rule, widen_i64_to_f64, Carried, ColumnCollation, ColumnComparison,
+    ColumnComparisonOf, ComparisonContext, CustomScalars, DeclaredType, FloatWidth,
+    GroupKeyEncoder, IntWidth, NamedColumnCollation, NoCustom, NoCustomScalars, NumericWidening,
+    NumericWidth, ScalarFamily, ScalarKind, ScalarKindOf, SumRule, TextCase, TextOperation,
+    TextResolution, TextRule, TextWidth, TrailingSpaces, Value, ValueKind, ValueKindOf,
 };
 pub use scalars_and_backend::{
-    Backend, CheckTexts, DecimalQuotientError, JsonDocument, ScalarCore, ScalarDecimal, ScalarKey,
-    ScalarText, ScalarTruth, SqliteJson, SqliteJsonStorage, TypeNames,
+    Backend, DecimalQuotientError, JsonDocument, ScalarCore, ScalarDecimal, ScalarKey, ScalarText,
+    ScalarTruth,
 };
-pub use shipped::{
-    MySql, MySqlTableNameCase, NamesFoldedAtLookup, NamesStoredAsWritten, NamesStoredLowercased,
-    Postgres, SQLite,
-};
+pub use shipped::Postgres;

@@ -1,14 +1,13 @@
-//! Split out of the former single `backend.rs`; the module boundary is now real
-//! rather than a banner comment.
+//! Scalar kinds, values and the comparison rules PostgreSQL applies to them.
 
-use super::{Backend, MySql, Postgres, SQLite, SqliteJson, SqliteJsonStorage};
-use alloc::string::ToString;
+use super::{Backend, Postgres};
+use std::string::ToString;
 
 /// Runtime tag naming either one builtin SQL type or one custom type.
 ///
 /// `C` names the embedder's own scalar types. The builtin position carries
 /// subql's own [`DeclaredType`], not the family sql-traits classifies into:
-/// a family is what three engines share, while a type is what one column
+/// a family is what several types share, while a type is what one column
 /// declares, and the difference between them is where answers diverge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ScalarKind<C> {
@@ -33,20 +32,19 @@ pub use sql_traits::utils::scalar_family::ScalarFamily;
 /// Re-exported for the same reason as [`ScalarFamily`]: a call site names
 /// whose concept it is using. subql held a mirror of these three until the
 /// upstream types could be written down and read back.
-pub use sql_traits::traits::{ColumnCollation, MySqlCollationPadding, NamedColumnCollation};
+pub use sql_traits::traits::{ColumnCollation, NamedColumnCollation};
 
 /// The width a declared floating-point type fixes.
 ///
-/// Measured: PostgreSQL's `real` and MySQL's `FLOAT` are float4, their
-/// `double precision` and `DOUBLE` are float8, and SQLite has one `REAL`
-/// which is float8. The width decides what the wire text means, what an
+/// Measured: PostgreSQL's `real` is float4 and its `double precision` is
+/// float8. The width decides what the wire text means, what an
 /// expression computes in, and what an aggregate accumulates in, so it
 /// belongs to the type rather than to each of those layers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum FloatWidth {
-    /// `real`, `float4`, MySQL `FLOAT`.
+    /// `real`, `float4`.
     Single,
-    /// `double precision`, `float8`, MySQL `DOUBLE`, SQLite `REAL`.
+    /// `double precision`, `float8`.
     Double,
 }
 
@@ -55,20 +53,18 @@ pub enum FloatWidth {
 /// It decides what a sum of that column answers, measured on PostgreSQL
 /// 16.15: `sum(smallint)` and `sum(int)` are `bigint`, so an exact total
 /// fits a 64-bit integer and overflows past it, while `sum(bigint)` is
-/// `numeric`, which has no 64-bit boundary at all. MySQL sums every width
-/// into a decimal and SQLite has one 64-bit integer.
+/// `numeric`, which has no 64-bit boundary at all.
 ///
 /// It also decides where PostgreSQL arithmetic overflows. Measured on
 /// PostgreSQL 18: `smallint + smallint` raises past 32767 and
-/// `integer + integer` past 2147483647, while MySQL computes every integer
-/// in 64 bits.
+/// `integer + integer` past 2147483647.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
 pub enum IntWidth {
     /// `smallint`, `int2`.
     Sixteen,
-    /// `integer`, and MySQL's narrower `TINYINT` and `MEDIUMINT`.
+    /// `integer`, `int4`.
     ThirtyTwo,
     /// `bigint`, `int8`.
     SixtyFour,
@@ -226,10 +222,8 @@ impl DeclaredType {
 
 /// The width a declared integer type fixes.
 ///
-/// Shared because the spelling is nearly the same everywhere: PostgreSQL
-/// writes `bigint`/`int8` and `smallint`/`int2`, MySQL `BIGINT` and
-/// `SMALLINT`, and SQLite calls its one 64-bit integer `INTEGER`, which
-/// each backend resolves for itself.
+/// PostgreSQL writes `bigint`/`int8` and `smallint`/`int2`, and every other
+/// integer type is 32 bits wide.
 #[must_use]
 pub fn declared_int_width(declared_type: &str) -> IntWidth {
     let declared = declared_type.trim();
@@ -246,8 +240,7 @@ pub fn declared_int_width(declared_type: &str) -> IntWidth {
 /// The exact type a family names, given the refinements the caller resolved
 /// from the declared type.
 ///
-/// The mechanism every backend's [`Backend::refine_declared_type`] shares: only
-/// the two refinements differ per engine, never the mapping.
+/// The mechanism [`Backend::refine_declared_type`] uses.
 #[must_use]
 pub const fn declared_type_of(
     family: ScalarFamily,
@@ -287,8 +280,8 @@ pub fn at_float4(double: f64) -> f64 {
 
 /// Whether a declared type names a fixed-width character type.
 ///
-/// The spellings PostgreSQL and MySQL share. `sql-traits` canonicalizes
-/// `CHARACTER(5)` to `CHAR`, so no width is parsed here.
+/// `sql-traits` canonicalizes `CHARACTER(5)` to `CHAR`, so no width is
+/// parsed here.
 #[must_use]
 pub fn declares_fixed_width_text(declared_type: &str) -> TextWidth {
     let declared = declared_type.trim();
@@ -532,32 +525,17 @@ mod scalar_kind_serde_tests {
         assert!(postcard::from_bytes::<ScalarKind<TestCustom>>(&[0, 19]).is_err());
     }
 
-    /// An interval names the interval kind, and the exact group value of a
-    /// kind answers only a value that names that kind back.
+    /// An interval names the interval kind.
     #[test]
-    fn an_interval_value_names_its_kind_and_answers_only_for_it() {
-        use super::{decode_exact_group_value, Value};
+    fn an_interval_value_names_its_kind() {
+        use super::Value;
         use crate::backend::{Interval, Postgres, ValueKind};
 
         let span = Interval::parse("1 mon").expect("PostgreSQL reads this interval");
         let value: Value<Postgres> = Value::Interval(span);
         assert_eq!(
             value.scalar_kind(),
-            Some(ValueKind::Builtin(ScalarFamily::Interval)),
-            "a span names the interval kind"
-        );
-        assert_eq!(
-            decode_exact_group_value::<Postgres>(
-                ValueKind::Builtin(ScalarFamily::Interval),
-                value.clone()
-            ),
-            Some(Value::Interval(span)),
-            "a span answers for the interval kind"
-        );
-        assert_eq!(
-            decode_exact_group_value::<Postgres>(ValueKind::Builtin(ScalarFamily::Int), value),
-            None,
-            "and refuses to answer for another"
+            Some(ValueKind::Builtin(ScalarFamily::Interval))
         );
     }
 
@@ -573,12 +551,12 @@ mod scalar_kind_serde_tests {
 
         let comparison = ColumnComparison::<TestCustom> {
             kind: ScalarKind::Builtin(DeclaredType::Text(TextWidth::Varying)),
-            declared_type: alloc::string::String::from("TEXT"),
+            declared_type: std::string::String::from("TEXT"),
             collation: named_collation("und-x-icu", true, Some("app"), false),
             labels: None,
         };
 
-        let mut expected = alloc::vec::Vec::new();
+        let mut expected = std::vec::Vec::new();
         // `ScalarKind::Builtin(Text(Varying))`.
         expected.extend_from_slice(&[0, 4]);
         // `declared_type`, length then text.
@@ -616,7 +594,7 @@ pub struct ColumnComparison<C> {
     /// Scalar kind used by subql.
     pub kind: ScalarKind<C>,
     /// Canonical declared SQL type.
-    pub declared_type: alloc::string::String,
+    pub declared_type: std::string::String,
     /// Column comparison metadata, as `sql-traits` resolves it.
     ///
     /// Persisted inside the compiled program through that crate's `serde`
@@ -628,7 +606,7 @@ pub struct ColumnComparison<C> {
     /// The labels of the column's enumerated type in their declared order,
     /// which is the order the type sorts in, or `None` for a column of any
     /// other type.
-    pub labels: Option<alloc::vec::Vec<alloc::string::String>>,
+    pub labels: Option<std::vec::Vec<std::string::String>>,
 }
 
 impl<C> ColumnComparison<C> {
@@ -639,47 +617,27 @@ impl<C> ColumnComparison<C> {
     /// type and not the width. The width is not available anyway:
     /// `sql-traits` canonicalizes `CHARACTER(5)` to `CHAR`.
     ///
-    /// This is only the type fact. Whether it makes a comparison ignore
-    /// trailing spaces is the backend's decision, because the engines
-    /// differ: PostgreSQL decides on the type, while MySQL decides on the
-    /// collation and strips a `CHAR` column's trailing spaces on write, so
-    /// no padded cell reaches a comparison at all.
+    /// This is only the type fact. Which operations then ignore trailing
+    /// spaces is decided per comparison.
     #[must_use]
     pub fn declares_char_type(&self) -> bool {
         self.kind
             .declared_type()
             .is_some_and(DeclaredType::is_fixed_width_text)
     }
-
-    /// Whether the column's collation declares that comparisons ignore
-    /// trailing spaces, which is MySQL's `PAD SPACE`.
-    ///
-    /// Not `const`: the padding is behind an accessor upstream.
-    #[must_use]
-    pub fn collation_pads_trailing_spaces(&self) -> bool {
-        match &self.collation {
-            ColumnCollation::Named(collation) => {
-                collation.mysql_padding() == Some(MySqlCollationPadding::PadSpace)
-            }
-            ColumnCollation::DatabaseDefault
-            | ColumnCollation::Unknown
-            | ColumnCollation::Absent => false,
-        }
-    }
 }
 
 /// Comparison facts under backend `B`.
 pub type ColumnComparisonOf<B> = ColumnComparison<<<B as Backend>::Custom as CustomScalars>::Kind>;
 
-/// How each side of a text comparison is read, once the backend has
-/// decided what the operands' declared types and collations mean.
+/// How each side of a text comparison is read, once the operands' declared
+/// types and collations are resolved.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum TrailingSpaces {
     /// Both sides keep their trailing spaces: the exact-bytes rule.
     BothSignificant,
     /// Neither side's trailing spaces count, which is PostgreSQL comparing
-    /// two `char` values, or a `char` against a `varchar` or a literal, and
-    /// MySQL under a `PAD SPACE` collation.
+    /// two `char` values, or a `char` against a `varchar` or a literal.
     BothIgnored,
     /// Only the left side's trailing spaces are dropped, which is
     /// PostgreSQL comparing a `char` column against a `text` one: the
@@ -705,14 +663,13 @@ impl TrailingSpaces {
 }
 
 /// Which text comparison the in-process comparator performs, once the
-/// backend has read the operands' collations.
+/// operands' collations are read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum TextCase {
     /// Compare the characters as they are.
     Exact,
-    /// Fold ASCII case only, which is what SQLite's `NOCASE` does and,
-    /// measured, all that it does: it leaves a ligature or a non-ASCII
-    /// letter alone.
+    /// Fold ASCII case only, as `ILIKE` does under a collation whose
+    /// folding is ASCII-only.
     AsciiNoCase,
 }
 
@@ -721,7 +678,7 @@ pub enum TextCase {
 ///
 /// PostgreSQL's default collation is the proof: equality is byte equality,
 /// while ordering is the locale's and byte order does not reproduce it. A
-/// single answer per column cannot express that, so the backend is asked
+/// single answer per column cannot express that, so the rule is resolved
 /// per operation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TextOperation {
@@ -729,14 +686,11 @@ pub enum TextOperation {
     Equality,
     /// `<`, `<=`, `>`, `>=`, `BETWEEN`, and extreme maintenance.
     Ordering,
-    /// `LIKE`. A separate operation because the engines do not answer it
-    /// like equality: PostgreSQL's `LIKE` reads a `char(n)` column's
-    /// padding where its `=` ignores it. Case handling is the engine's
-    /// too: measured, PostgreSQL and MySQL under a binary collation
-    /// answer `'ABC' LIKE 'abc'` false while SQLite answers it true.
+    /// `LIKE`. A separate operation because PostgreSQL does not answer it
+    /// like equality: its `LIKE` reads a `char(n)` column's padding where
+    /// its `=` ignores it.
     Pattern,
-    /// `ILIKE`, which only PostgreSQL has: MySQL answers a syntax error
-    /// and SQLite has no such keyword.
+    /// `ILIKE`.
     ///
     /// Its folding is the locale's, and reproducible only where that
     /// folding is ASCII-only. Measured on a `en_US.utf8` database,
@@ -810,120 +764,40 @@ impl TextRule {
 /// `9007199254740992`, the smallest pair `f64` cannot separate:
 ///
 /// ```text
-/// pair                 pg      mysql   sqlite
-/// integer vs float     lossy   lossy   exact
-/// integer vs decimal   exact   exact   no decimal type
-/// decimal vs float     lossy   lossy   no decimal type
+/// pair                 answer
+/// integer vs float     lossy
+/// integer vs decimal   exact
+/// decimal vs float     lossy
 /// ```
 ///
-/// So there is no single widening. PostgreSQL and MySQL cast the other
-/// operand to `double precision` when one side is a float, and compare
-/// exactly against a decimal; SQLite compares an integer against a real
-/// without rounding either.
+/// PostgreSQL casts the other operand to `double precision` when one side
+/// is a float, and compares exactly against a decimal.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NumericWidening {
     /// Compare in `f64`, reproducing a cast to `double precision`. Two
     /// integers `f64` cannot separate then compare equal, which is what
-    /// those engines answer.
+    /// PostgreSQL answers.
     AtFloatWidth,
     /// Compare without losing a digit.
     Exact,
 }
 
-/// How an engine spells the equality that holds between two `NULL`s.
-///
-/// Measured 2026-09-24: PostgreSQL 16 and SQLite 3.51 accept
-/// `IS [NOT] DISTINCT FROM` and reject `<=>`, and MySQL 8.0.46 accepts `<=>`
-/// and rejects `IS DISTINCT FROM` with `ERROR 1064`. Both spellings ask one
-/// question, so a spelling the engine rejects is left to the engine to reject.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum NullSafeEquality {
-    /// `a IS [NOT] DISTINCT FROM b`, the standard's spelling.
-    DistinctFrom,
-    /// `a <=> b`, true exactly where `a IS NOT DISTINCT FROM b` is.
-    Spaceship,
-}
-
-impl NullSafeEquality {
-    /// The spelling as it is written, for a refusal to name.
-    #[must_use]
-    pub const fn spelling(self) -> &'static str {
-        match self {
-            Self::DistinctFrom => "IS [NOT] DISTINCT FROM",
-            Self::Spaceship => "<=>",
-        }
-    }
-}
-
-/// What `/` answers, which is an engine's choice and not one rule.
-///
-/// Measured 2026-09-05 on PostgreSQL 16.15, MySQL 8.4.11 and SQLite
-/// 3.51.1, and read back to both servers' sources:
-///
-/// ```text
-/// expression           pg                      mysql        sqlite
-/// 7 / 2                3                       3.5000       3
-/// 1 / 3                0                       0.333333333  0
-/// 1::numeric / 3       0.33333333333333333333  -            no decimal type
-/// ```
-///
-/// Two independent choices hide in that table. Whether an integer
-/// quotient stays an integer: PostgreSQL and SQLite truncate toward zero,
-/// MySQL answers a decimal instead, so `7 / 2 > 3` is false on two
-/// engines and true on the third. And what scale a decimal quotient
-/// carries, since neither engine computes one exactly.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum DivisionRule {
-    /// Two integers divide to an integer, truncated toward zero, and a
-    /// decimal quotient carries the scale that gives sixteen significant
-    /// digits, rounded half away from zero.
-    ///
-    /// PostgreSQL's rule, from `select_div_scale`
-    /// (`src/backend/utils/adt/numeric.c`), whose scale is
-    /// `max(16 - quotient_weight * 4, dividend_scale, divisor_scale, 0)`
-    /// where the weight counts four-digit words. Byte-identical in
-    /// PostgreSQL 12 through 17 and driven by no session variable.
-    ///
-    /// SQLite states this too, and only its integer half ever runs: its
-    /// numeric tower is `INTEGER` and `REAL`, so no decimal value reaches
-    /// arithmetic.
-    IntegersTruncate,
-    /// Every quotient is a decimal, even for two integers, and its
-    /// fractional digits are quantised to whole nine-digit words and
-    /// truncated toward zero.
-    ///
-    /// MySQL's rule, from `do_div_mod` (`mysys/decimal.cc`):
-    ///
-    /// ```text
-    /// frame1 = ceil(dividend_scale / 9) * 9
-    /// frame2 = ceil(divisor_scale  / 9) * 9
-    /// adj    = max(0, increment - ((frame1 - dividend_scale) + (frame2 - divisor_scale)))
-    /// digits = ceil((frame1 + frame2 + adj) / 9) * 9
-    /// ```
-    ///
-    /// Nine is `DIG_PER_DEC1`, the digits one stored word holds. The
-    /// `increment` is a session setting, so this rule needs
-    /// [`DivisionPrecisionIncrement`] before it can answer at all.
-    /// Byte-identical in MySQL 5.7 through 9.0 and in MariaDB 11.4.
-    QuotientsAreDecimalInWords,
-}
-
 /// What a `SUM` accumulates in, and therefore what it answers.
 ///
-/// Measured 2026-09-05 on PostgreSQL 16.15, MySQL 8.4.11 and SQLite
-/// 3.51.1. No engine sums in `f64`, and no two agree:
+/// Measured 2026-09-05 on PostgreSQL 16.15:
 ///
 /// ```text
-/// column           pg                    mysql           sqlite
-/// smallint, int    bigint                decimal(32,0)   integer
-/// bigint           numeric               decimal(41,0)   integer
-/// numeric          numeric, scale kept   decimal, kept   no decimal type
-/// real, double     double precision      double          real
+/// column           sum
+/// smallint, int    bigint
+/// bigint           numeric
+/// numeric          numeric, scale kept
+/// real             real
+/// double           double precision
+/// interval         interval
 /// ```
 ///
-/// None of them is unbounded either, and they run out differently, which
-/// is why the boundary rides on the variant rather than being checked once
-/// somewhere central.
+/// Each runs out differently, which is why the boundary rides on the
+/// variant rather than being checked once somewhere central.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SumRule {
     /// Exact in 64 bits, and the engine raises when a total does not fit.
@@ -931,26 +805,14 @@ pub enum SumRule {
     /// PostgreSQL's `sum(smallint)` and `sum(int)`, whose result is
     /// `bigint`.
     Integer,
-    /// Exact in 64 bits until a non-integer value joins, at which point
-    /// the total becomes a double, and the engine raises on a 64-bit
-    /// overflow before that.
-    ///
-    /// SQLite, measured: two rows of `i64::MAX` answer `integer
-    /// overflow`, while `1 + 2 + 0.5` answers `3.5` typed `real`.
-    IntegerPromotingToDouble,
     /// Exact decimal, bounded by `integer_digits` digits ahead of the
-    /// decimal point when the engine has such a bound.
+    /// decimal point.
     ///
     /// PostgreSQL's `numeric` stops at 131072 integer digits and answers
-    /// `value overflows numeric format`, which two rows can reach. MySQL
-    /// states no bound here because none is reachable: its `SELECT`
-    /// widens past `DECIMAL(65)`, answering 68 digits over 200 rows and 70
-    /// over 51200, and its internal ceiling needs about 10^16 rows of the
-    /// widest column it permits. The out-of-range error MySQL documents
-    /// belongs to storing such a total in a column, not to computing it.
+    /// `value overflows numeric format`, which two rows can reach.
     Decimal {
-        /// Digits permitted ahead of the decimal point, or `None` when the
-        /// engine has no reachable bound.
+        /// Digits permitted ahead of the decimal point, or `None` for no
+        /// reachable bound.
         integer_digits: Option<u32>,
     },
     /// Single precision, rounding at every addition, and the engine
@@ -964,13 +826,8 @@ pub enum SumRule {
     /// `16777218`. Two rows of `3e38` answer `ERROR: value out of
     /// range: overflow`.
     Single,
-    /// A double, which is what the other engines sum a floating column
-    /// into whatever its declared width.
-    ///
-    /// Measured: MySQL's `SUM` over a `FLOAT` column holding three
-    /// `0.1`s answers `0.30000000447034836` and its `16777216, 1, 1`
-    /// answers `16777218`, so it widens each cell first. SQLite has no
-    /// single-precision storage to widen.
+    /// A double, PostgreSQL's `sum(double precision)`, which raises when a
+    /// finite pair leaves the range.
     Double,
     /// PostgreSQL's `sum(interval)`, months, days and microseconds summed
     /// apart, which raises `interval out of range` when one leaves its
@@ -978,9 +835,9 @@ pub enum SumRule {
     Interval,
 }
 
-/// What a backend can do with one text comparison.
+/// What PostgreSQL makes of one text comparison.
 ///
-/// Three answers, not two, because the engines have three. A rule is
+/// Three answers, not two. A rule is
 /// reproducible in process; a read is needed when the engine answers
 /// something this comparator cannot compute; and some statements the
 /// engine will not execute at all, which is neither.
@@ -1019,20 +876,16 @@ impl TextResolution {
     }
 }
 
-/// Whether two operands' collations can resolve together, and under
-/// which one, for an engine that refuses a mismatch.
+/// Whether two operands' collations cannot resolve together.
 ///
-/// Measured, the shape is the same on PostgreSQL and MySQL: two columns
-/// naming different collations is an error, while a column against the
-/// database default or against a literal resolves to the named one.
+/// Measured on PostgreSQL, two columns naming different collations is an
+/// error, while a column against the database default or against a literal
+/// resolves to the named one.
 ///
 /// ```text
-/// pg      c ("C")   = p ("POSIX")     ERROR could not determine which collation
-/// pg      c ("C")   = d (default)     t
-/// pg      c ("C")   = 'ab'            t
-/// mysql   b (_bin)  = n (_0900_bin)   ERROR 1267 illegal mix of collations
-/// mysql   b (_bin)  = d (default)     1, the binary collation wins
-/// mysql   b (_bin)  = 'ab'            1
+/// c ("C")   = p ("POSIX")     ERROR could not determine which collation
+/// c ("C")   = d (default)     t
+/// c ("C")   = 'ab'            t
 /// ```
 pub(super) fn named_collations_conflict<B: Backend>(comparison: &ComparisonContext<'_, B>) -> bool {
     let named = |side: Option<&ColumnComparisonOf<B>>| match side.map(|facts| &facts.collation) {
@@ -1047,175 +900,24 @@ pub(super) fn named_collations_conflict<B: Backend>(comparison: &ComparisonConte
     }
 }
 
-/// What an engine answers when a floating total leaves its range.
+/// How `left` and `right` order under PostgreSQL's float order, where `NaN`
+/// equals itself and outranks every other number.
 ///
-/// Measured 2026-09-05, and no two engines agree:
-///
-/// ```text
-/// pg      SUM over 1e308, 1e308 (float8)   ERROR value out of range: overflow
-/// mysql   SUM over 1e308, 1e308 (DOUBLE)   0, no error on the aggregate
-/// mysql   SUM over 1e308, 1e308, -1e308    0: once out of range it stays there
-/// mysql   SUM over 1e308, -1e308, 1e308    1e308: accumulated in scan order
-/// sqlite  SUM over 9e307, 9e307            inf
-/// sqlite  SUM over 9e307, 9e307, -9e307    inf, plain IEEE
-/// ```
-///
-/// MySQL's `0` is measured on 8.0.46 and 8.4.11 alike, and the
-/// interleaved case answering `1e308` shows the total really is
-/// accumulated in scan order rather than pre-checked. Its `+` operator
-/// raising `ERROR 1690 DOUBLE value is out of range` while its `SUM`
-/// answers `0` is MySQL disagreeing with itself, not with us.
-///
-/// A finite pair leaving range is a different question from a non-finite
-/// *input*, which folds through to a non-finite answer on every engine.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum FloatSumOverflow {
-    /// The engine raises, so there is no total to report and maintenance
-    /// stops. PostgreSQL.
-    Raises,
-    /// The engine answers a number that an incremental fold cannot
-    /// reproduce, so the total is not maintainable and a read answers
-    /// instead. MySQL.
-    ///
-    /// Measured, MySQL's `0` depends on the whole row set rather than on
-    /// a running value: `1e308, 1e308` answers `0`, adding `-1e308`
-    /// still answers `0`, and reordering to `1e308, -1e308, 1e308`
-    /// answers `1e308`. A fold that has already left range has
-    /// destroyed the information the answer needs, and it cannot know
-    /// whether a later row would have kept the recomputed total in
-    /// range. Reproducing `0` by resetting and continuing gets the
-    /// second of those measurements wrong; holding `0` for good gets a
-    /// row leaving wrong. So this stops maintenance, which is what
-    /// decision 1 of the plan chose for every contribution the fold
-    /// cannot reverse.
-    Unmaintainable,
-    /// The total saturates to an infinity, which is IEEE. SQLite.
-    Saturates,
-}
-
-/// How an engine orders a float against another number.
-///
-/// IEEE leaves every pair involving `NaN` unordered, and PostgreSQL does
-/// not: measured on 16.15, `'NaN'::float8 = 'NaN'::float8` is true and
+/// Measured on 16.15, `'NaN'::float8 = 'NaN'::float8` is true and
 /// `'NaN'::float8 > 1` is true, and so is the same pair widened from an
-/// `int` or a `numeric`, since the engine widens the other operand and
-/// then applies its own float order.
-///
-/// A rule rather than an arm inside one comparison, because it has to be
-/// read from two places that would otherwise disagree: the same-scalar
-/// float comparison, and the cross-kind pair that widens both sides to a
-/// double first. Spelling it twice is how `537ea04`'s correction came to
-/// reach only one of them.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum FloatOrder {
-    /// IEEE: a pair involving `NaN` has no order at all.
-    ///
-    /// MySQL and SQLite, truthfully rather than by default: measured,
-    /// MySQL refuses a non-finite double on the way into a column with
-    /// `ERROR 1367 Illegal double '1e400' value found during parsing`, so
-    /// no `NaN` cell reaches a comparison, and SQLite binds one as
-    /// `NULL`.
-    Ieee,
-    /// `NaN` equals itself and outranks every other number, PostgreSQL's
-    /// own total order.
-    NanIsGreatest,
-}
-
-impl FloatOrder {
-    /// How `left` and `right` order under this rule, or `None` when the
-    /// rule leaves them unordered.
-    #[must_use]
-    pub fn compare(self, left: f64, right: f64) -> Option<core::cmp::Ordering> {
-        match self {
-            Self::Ieee => left.partial_cmp(&right),
-            Self::NanIsGreatest => match (left.is_nan(), right.is_nan()) {
-                (true, true) => Some(core::cmp::Ordering::Equal),
-                (true, false) => Some(core::cmp::Ordering::Greater),
-                (false, true) => Some(core::cmp::Ordering::Less),
-                (false, false) => left.partial_cmp(&right),
-            },
-        }
-    }
-}
-
-/// Which shape a variance seed can read the spread back in.
-///
-/// A stable fold keeps the sum of squared deviations, and the cheapest
-/// way to seed it is to ask the engine for its own: `VAR_POP(x) *
-/// COUNT(x)`, which PostgreSQL and MySQL compute stably and which
-/// measured exactly `2` over `100000000.0`, `100000001.0` and
-/// `100000002.0`.
-///
-/// SQLite has no variance function at all, so it cannot express that
-/// product: the seed query answers `no such function: VAR_POP`. There the
-/// only shape a single projection can ask for is a sum of squares, and
-/// the deviations are derived from it, which is the cancellation this fold
-/// exists to avoid and is therefore as good as that engine gets.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum VarianceSeed {
-    /// `VAR_POP(x) * COUNT(x)`, the engine's own stable answer.
-    EnginesOwn,
-    /// `SUM(x * 1.0 * x)`, from which the deviations are derived, for an
-    /// engine with no variance function to ask.
-    SumOfSquares,
-}
-
-/// What `AVG` answers over a column whose total is exact.
-///
-/// Measured 2026-09-05. PostgreSQL and MySQL both answer an exact
-/// decimal, each by its own division rule: `avg(int)` of 1 and 2 is
-/// `1.5000000000000000` on PostgreSQL, sixteen significant digits, and
-/// `avg` over 1, 2, 2 compares as `1.666666666` on MySQL, nine digits
-/// truncated, whatever the `1.6667` it prints. SQLite answers a real for
-/// every column, and inexactly: `avg` of one row of `9007199254740993` is
-/// `9.00719925474099e+15`.
-///
-/// A floating column averages into a double everywhere, which follows
-/// from its total rather than from this rule.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum MeanRule {
-    /// The mean of an exact total is an exact decimal, computed the way
-    /// this engine computes a decimal quotient. PostgreSQL and MySQL.
-    Exact,
-    /// Every mean is a double. SQLite.
-    Double,
-}
-
-/// MySQL's `div_precision_increment`, as the deployment declares it.
-///
-/// A session setting, default 4, valid from 0 through 30
-/// (`Sys_var_ulong Sys_div_precincrement`, `sql/sys_vars.cc`), and it is
-/// answer-visible rather than cosmetic. Measured on MySQL 8.4.11, `1 / 3`
-/// compares as `0` at increment 0, as `0.333333333` at 4 and 9, and as
-/// `0.333333333333333333` at 10, because
-/// [`DivisionRule::QuotientsAreDecimalInWords`] spends it a whole word at
-/// a time.
-///
-/// Nothing in a row carries it, so a caller compiling division passes it to
-/// [`crate::compile()`], which refuses the operator without it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
-pub struct DivisionPrecisionIncrement(u8);
-
-impl DivisionPrecisionIncrement {
-    /// The largest increment MySQL accepts, `DECIMAL_MAX_SCALE`.
-    const MAX: u8 = 30;
-
-    /// The declared increment, or `None` when the server would reject it.
-    ///
-    /// Read one from a deployment with
-    /// `SELECT @@div_precision_increment`.
-    #[must_use]
-    pub const fn new(increment: u8) -> Option<Self> {
-        if increment > Self::MAX {
-            return None;
-        }
-        Some(Self(increment))
-    }
-
-    /// The declared digits, as the quotient formula spends them.
-    #[must_use]
-    pub const fn digits(self) -> u8 {
-        self.0
+/// `int` or a `numeric`, since the engine widens the other operand and then
+/// applies its own float order. Both the same-scalar float comparison and
+/// the cross-kind pair widened to a double read this one function.
+#[must_use]
+pub fn float_order(left: f64, right: f64) -> core::cmp::Ordering {
+    match (left.is_nan(), right.is_nan()) {
+        (true, true) => core::cmp::Ordering::Equal,
+        (true, false) => core::cmp::Ordering::Greater,
+        (false, true) => core::cmp::Ordering::Less,
+        // Two numbers always order, and `-0` equals `0` as on the server.
+        (false, false) => left
+            .partial_cmp(&right)
+            .unwrap_or(core::cmp::Ordering::Equal),
     }
 }
 
@@ -1283,7 +985,7 @@ impl<'a, B: Backend> ComparisonContext<'a, B> {
     /// comparison between two different enumerated types, as the engine
     /// does.
     #[must_use]
-    pub fn labels(&self) -> Option<&'a [alloc::string::String]> {
+    pub fn labels(&self) -> Option<&'a [std::string::String]> {
         self.left
             .and_then(|facts| facts.labels.as_deref())
             .or_else(|| self.right.and_then(|facts| facts.labels.as_deref()))
@@ -1302,11 +1004,11 @@ impl<'a, B: Backend> ComparisonContext<'a, B> {
 }
 
 type GroupKeyComponentEncoder<B> =
-    fn(&ColumnComparisonOf<B>, &Value<B>, &mut alloc::vec::Vec<u8>) -> bool;
+    fn(&ColumnComparisonOf<B>, &Value<B>, &mut std::vec::Vec<u8>) -> bool;
 
 /// Canonical identity encoder selected for one grouped projection.
 pub struct GroupKeyEncoder<B: Backend> {
-    columns: alloc::sync::Arc<[ColumnComparisonOf<B>]>,
+    columns: std::sync::Arc<[ColumnComparisonOf<B>]>,
     encode_component: GroupKeyComponentEncoder<B>,
 }
 
@@ -1314,7 +1016,7 @@ impl<B: Backend> GroupKeyEncoder<B> {
     /// Creates an encoder from resolved columns and one backend component writer.
     #[must_use]
     pub fn new(
-        columns: alloc::vec::Vec<ColumnComparisonOf<B>>,
+        columns: std::vec::Vec<ColumnComparisonOf<B>>,
         encode_component: GroupKeyComponentEncoder<B>,
     ) -> Self {
         Self {
@@ -1325,12 +1027,12 @@ impl<B: Backend> GroupKeyEncoder<B> {
 
     /// Encodes one tuple, or refuses values outside the selected column domain.
     #[must_use]
-    pub fn encode(&self, values: &[Value<B>]) -> Option<alloc::vec::Vec<u8>> {
+    pub fn encode(&self, values: &[Value<B>]) -> Option<std::vec::Vec<u8>> {
         let count = u16::try_from(self.columns.len()).ok()?;
         if values.len() != self.columns.len() {
             return None;
         }
-        let mut key = alloc::vec::Vec::new();
+        let mut key = std::vec::Vec::new();
         key.extend_from_slice(b"SQGK");
         key.push(1);
         key.extend_from_slice(&count.to_be_bytes());
@@ -1357,7 +1059,7 @@ impl<B: Backend> GroupKeyEncoder<B> {
 impl<B: Backend> Clone for GroupKeyEncoder<B> {
     fn clone(&self) -> Self {
         Self {
-            columns: alloc::sync::Arc::clone(&self.columns),
+            columns: std::sync::Arc::clone(&self.columns),
             encode_component: self.encode_component,
         }
     }
@@ -1371,7 +1073,7 @@ impl<B: Backend> core::fmt::Debug for GroupKeyEncoder<B> {
     }
 }
 
-struct AppendPostcard<'a>(&'a mut alloc::vec::Vec<u8>);
+struct AppendPostcard<'a>(&'a mut std::vec::Vec<u8>);
 
 impl postcard::ser_flavors::Flavor for AppendPostcard<'_> {
     type Output = ();
@@ -1392,7 +1094,7 @@ impl postcard::ser_flavors::Flavor for AppendPostcard<'_> {
 }
 
 fn append_postcard<T: serde::Serialize + ?Sized>(
-    output: &mut alloc::vec::Vec<u8>,
+    output: &mut std::vec::Vec<u8>,
     value: &T,
 ) -> bool {
     postcard::serialize_with_flavor::<T, AppendPostcard<'_>, ()>(value, AppendPostcard(output))
@@ -1402,7 +1104,7 @@ fn append_postcard<T: serde::Serialize + ?Sized>(
 fn encode_exact_component<B: Backend>(
     column: &ColumnComparisonOf<B>,
     value: &Value<B>,
-    output: &mut alloc::vec::Vec<u8>,
+    output: &mut std::vec::Vec<u8>,
 ) -> bool {
     if let (ScalarKind::Custom(kind), Value::Custom(custom)) = (&column.kind, value) {
         return *kind == <B::Custom as CustomScalars>::kind_of(custom)
@@ -1432,39 +1134,8 @@ fn encode_exact_component<B: Backend>(
     }
 }
 
-pub(super) fn default_group_key_encoder<B: Backend>(
-    columns: alloc::vec::Vec<ColumnComparisonOf<B>>,
-) -> Option<GroupKeyEncoder<B>> {
-    let supported = columns.iter().all(|column| {
-        matches!(
-            column.kind.family(),
-            Some(
-                ScalarFamily::Int
-                    | ScalarFamily::Bool
-                    | ScalarFamily::Bytes
-                    | ScalarFamily::Timestamp
-                    | ScalarFamily::TimestampTz
-                    | ScalarFamily::Date
-                    | ScalarFamily::Time
-            )
-        )
-    });
-    supported.then(|| GroupKeyEncoder::new(columns, encode_exact_component::<B>))
-}
-
-pub(super) fn decode_exact_group_value<B: Backend>(
-    kind: ValueKindOf<B>,
-    value: Value<B>,
-) -> Option<Value<B>> {
-    if value.is_null() || value.scalar_kind() == Some(kind) {
-        Some(value)
-    } else {
-        None
-    }
-}
-
-/// The widening PostgreSQL and MySQL share: a float against an exact operand
-/// puts the pair at float width, and an integer against a decimal is exact.
+/// PostgreSQL's widening: a float against an exact operand puts the pair at
+/// float width, and an integer against a decimal is exact.
 #[must_use]
 pub(super) const fn standard_numeric_widening(
     left: ScalarFamily,
@@ -1482,8 +1153,8 @@ pub(super) const fn standard_numeric_widening(
     }
 }
 
-/// The group-key decode PostgreSQL and MySQL share: a float column reads an
-/// exact key back as a float, since neither engine keys a float group.
+/// The group-key decode of PostgreSQL: a float column reads an exact key
+/// back as a float, since PostgreSQL keys no float group.
 pub(super) fn decode_widening_group_value<B>(
     kind: ValueKindOf<B>,
     value: Value<B>,
@@ -1522,7 +1193,7 @@ pub const fn widen_i64_to_f64(value: i64) -> f64 {
 }
 
 fn append_tagged<T: serde::Serialize + ?Sized>(
-    output: &mut alloc::vec::Vec<u8>,
+    output: &mut std::vec::Vec<u8>,
     tag: u8,
     value: &T,
 ) -> bool {
@@ -1532,7 +1203,7 @@ fn append_tagged<T: serde::Serialize + ?Sized>(
 
 /// Write one text component under the rule the comparator uses, so a group
 /// key and a predicate never disagree about which values are the same.
-fn append_text(output: &mut alloc::vec::Vec<u8>, tag: u8, value: &str, rule: TextRule) -> bool {
+fn append_text(output: &mut std::vec::Vec<u8>, tag: u8, value: &str, rule: TextRule) -> bool {
     let trimmed = match rule.spaces {
         TrailingSpaces::BothSignificant => value,
         // One column against itself, so the one-sided rules cannot arise.
@@ -1640,60 +1311,6 @@ pub(super) fn postgres_enumerated_rule<B: super::Backend>(
     Some(TextResolution::Rule(TextRule::EXACT))
 }
 
-/// The in-process comparison for a MySQL column, or `None` when none
-/// reproduces it.
-///
-/// Only the binary collations qualify. Measured on 8.4.11: the server
-/// default folds case and accents, and `utf8mb4_0900_as_cs` reports the NFC
-/// and NFD spellings of one letter equal, so case sensitivity is not byte
-/// exactness. Padding still differs inside the binary family, which
-/// `information_schema.COLLATIONS.PAD_ATTRIBUTE` names: `utf8mb4_bin` is
-/// `PAD SPACE` and `utf8mb4_0900_bin` is `NO PAD`, both measured.
-pub(super) fn mysql_binary_text_rule(column: &ColumnComparisonOf<MySql>) -> Option<TextRule> {
-    let ColumnCollation::Named(collation) = &column.collation else {
-        return None;
-    };
-    let name = collation.name().name();
-    if !name.to_ascii_lowercase().ends_with("_bin") {
-        return None;
-    }
-    let spaces = match collation.mysql_padding() {
-        Some(MySqlCollationPadding::PadSpace) => TrailingSpaces::BothIgnored,
-        Some(MySqlCollationPadding::NoPad) => TrailingSpaces::BothSignificant,
-        None if name.eq_ignore_ascii_case("utf8mb4_bin") => TrailingSpaces::BothIgnored,
-        None if name.eq_ignore_ascii_case("utf8mb4_0900_bin") => TrailingSpaces::BothSignificant,
-        // A binary collation this build cannot place on either side of the
-        // padding question is not reproduced, rather than guessed.
-        None => return None,
-    };
-    Some(TextRule::EXACT.with_spaces(spaces))
-}
-
-/// The in-process comparison for a SQLite column.
-///
-/// All three built-in collations are exactly reproducible, and the same
-/// rule serves every operation. `NOCASE` folds ASCII case only, measured:
-/// it leaves a ligature and the NFC/NFD distinction alone.
-pub(super) fn sqlite_text_rule(column: &ColumnComparisonOf<SQLite>) -> Option<TextRule> {
-    let name = match &column.collation {
-        ColumnCollation::DatabaseDefault => return Some(TextRule::EXACT),
-        ColumnCollation::Named(collation) => collation.name().name(),
-        ColumnCollation::Unknown | ColumnCollation::Absent => return None,
-    };
-    if name.eq_ignore_ascii_case("binary") {
-        Some(TextRule::EXACT)
-    } else if name.eq_ignore_ascii_case("nocase") {
-        Some(TextRule {
-            case: TextCase::AsciiNoCase,
-            spaces: TrailingSpaces::BothSignificant,
-        })
-    } else if name.eq_ignore_ascii_case("rtrim") {
-        Some(TextRule::EXACT.with_spaces(TrailingSpaces::BothIgnored))
-    } else {
-        None
-    }
-}
-
 /// PostgreSQL `jsonb` equality, for values already known to be storable.
 ///
 /// A value refused by the canonical crate cannot have come from a server, and the one path
@@ -1715,7 +1332,7 @@ pub fn jsonb_payloads_equal<B: Backend>(left: &B::Jsonb, right: &B::Jsonb) -> bo
 pub(super) fn encode_postgres_component<V: postgres_jsonb_canonical::PgVersion + 'static>(
     column: &ColumnComparisonOf<Postgres<V>>,
     value: &Value<Postgres<V>>,
-    output: &mut alloc::vec::Vec<u8>,
+    output: &mut std::vec::Vec<u8>,
 ) -> bool {
     match (column.kind.family(), value) {
         (Some(ScalarFamily::Float), Value::Float(value)) => {
@@ -1735,76 +1352,6 @@ pub(super) fn encode_postgres_component<V: postgres_jsonb_canonical::PgVersion +
             // Restores `output` itself on refusal, so a rejected value leaves no partial
             // component behind in the group key.
             postgres_jsonb_canonical::encode_into::<V>(&document, output).is_ok()
-        }
-        _ => encode_exact_component(column, value, output),
-    }
-}
-
-pub(super) fn encode_mysql_component<C: super::shipped::MySqlTableNameCase>(
-    column: &ColumnComparisonOf<MySql<C>>,
-    value: &Value<MySql<C>>,
-    output: &mut alloc::vec::Vec<u8>,
-) -> bool {
-    match (column.kind.family(), value) {
-        (Some(ScalarFamily::Float), Value::Float(value)) => {
-            append_tagged(output, 3, &canonical_f64(*value))
-        }
-        (Some(ScalarFamily::String), Value::String(value)) => {
-            single_column_rule::<MySql<C>>(column)
-                .is_some_and(|rule| append_text(output, 4, value, rule))
-        }
-        (Some(ScalarFamily::Uuid), Value::Uuid(value)) => single_column_rule::<MySql<C>>(column)
-            .is_some_and(|rule| append_text(output, 6, value, rule)),
-        (Some(ScalarFamily::Decimal), Value::Decimal(value)) => {
-            append_tagged(output, 11, &value.normalized())
-        }
-        _ => encode_exact_component(column, value, output),
-    }
-}
-
-fn append_sqlite_json(
-    column: &ColumnComparisonOf<SQLite>,
-    value: &SqliteJson,
-    output: &mut alloc::vec::Vec<u8>,
-) -> bool {
-    match value.storage() {
-        SqliteJsonStorage::Text(value) => single_column_rule::<SQLite>(column)
-            .is_some_and(|rule| append_text(output, 0, value, rule)),
-        SqliteJsonStorage::Integer(value) => append_tagged(output, 1, value),
-        SqliteJsonStorage::Real(value) => {
-            let canonical = canonical_f64(*value);
-            if canonical % 1.0 == 0.0 {
-                if let Some(integer) = sql_values::parse_i64(&canonical.to_string()) {
-                    return append_tagged(output, 1, &integer);
-                }
-            }
-            append_tagged(output, 2, &canonical)
-        }
-        SqliteJsonStorage::Blob(value) => append_tagged(output, 3, value),
-    }
-}
-
-pub(super) fn encode_sqlite_component(
-    column: &ColumnComparisonOf<SQLite>,
-    value: &Value<SQLite>,
-    output: &mut alloc::vec::Vec<u8>,
-) -> bool {
-    match (column.kind.family(), value) {
-        // SQLite stores NaN as SQL NULL, so only synthetic values reach this arm.
-        (Some(ScalarFamily::Float), Value::Float(value)) => {
-            append_tagged(output, 3, &canonical_f64(*value))
-        }
-        (Some(ScalarFamily::String), Value::String(value)) => single_column_rule::<SQLite>(column)
-            .is_some_and(|rule| append_text(output, 4, value, rule)),
-        (Some(ScalarFamily::Uuid), Value::Uuid(value)) => single_column_rule::<SQLite>(column)
-            .is_some_and(|rule| append_text(output, 6, value, rule)),
-        (Some(ScalarFamily::Json), Value::Json(value)) => {
-            output.push(12);
-            append_sqlite_json(column, value, output)
-        }
-        (Some(ScalarFamily::Jsonb), Value::Jsonb(value)) => {
-            output.push(13);
-            append_sqlite_json(column, value, output)
         }
         _ => encode_exact_component(column, value, output),
     }
@@ -2272,7 +1819,7 @@ impl<B: Backend> PartialEq for Value<B> {
 
 #[cfg(test)]
 mod jsonb_order_tests {
-    use alloc::vec::Vec;
+    use std::vec::Vec;
 
     /// PostgreSQL 16.15 answering `SELECT left > right` for each pair, as
     /// measured for this crate's `jsonb` work.
@@ -2322,6 +1869,47 @@ mod jsonb_order_tests {
             disagreements,
             ["[]", "true", "false", "1", "\"a\""],
             "the pairs whose byte order contradicts the server, keyed by left operand"
+        );
+    }
+}
+
+#[cfg(test)]
+mod decimal_tests {
+    use crate::backend::{Backend, Postgres, ScalarDecimal, ScalarFamily, Value, ValueKind};
+
+    fn numeric(text: &str) -> <Postgres as Backend>::Decimal {
+        ScalarDecimal::parse_decimal(text).expect("a numeric")
+    }
+
+    /// PostgreSQL keys no float group, so a numeric key read back into a
+    /// float column is that float.
+    #[test]
+    fn a_decimal_group_key_reads_back_into_a_float_column_as_a_float() {
+        assert_eq!(
+            <Postgres as Backend>::decode_group_value(
+                ValueKind::from(ScalarFamily::Float),
+                Value::Decimal(numeric("1.5"))
+            ),
+            Some(Value::Float(1.5))
+        );
+    }
+
+    /// A numeric reads into a `BigDecimal` and back, except `NaN`, an
+    /// infinity and a value past its range.
+    #[test]
+    fn a_decimal_reads_into_a_big_decimal_and_back() {
+        let value = numeric("-1.25");
+        let big = value.to_big_decimal().expect("a BigDecimal").into_owned();
+        assert_eq!(ScalarDecimal::from_big_decimal(big), Some(value));
+        for unheld in ["NaN", "Infinity", "-Infinity"] {
+            assert_eq!(numeric(unheld).to_big_decimal(), None, "{unheld}");
+        }
+        let huge = "1e200000"
+            .parse::<bigdecimal::BigDecimal>()
+            .expect("a BigDecimal");
+        assert_eq!(
+            <<Postgres as Backend>::Decimal as ScalarDecimal>::from_big_decimal(huge),
+            None
         );
     }
 }

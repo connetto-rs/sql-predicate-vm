@@ -4,17 +4,16 @@
 //! a caller applies to its own statement, so the rule is stated once here.
 
 use crate::{catalog, CompileError};
-use alloc::string::ToString;
-use alloc::vec::Vec;
-use sql_traits::{
-    prelude::DatabaseLike, structs::TargetName, utils::identifier_resolution::identifiers_match,
-};
+use sql_traits::prelude::DatabaseLike;
+use sql_traits::{structs::TargetName, utils::identifier_resolution::identifiers_match};
 use sqlparser::ast::{
     BinaryOperator, CastKind, Distinct, Expr, Fetch, ForClause, FormatClause, Function,
     FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, InTarget, LimitClause,
     LockClause, ObjectName, PipeOperator, Query, Select, SelectItem, SelectModifiers, SetExpr,
     Setting, TableFactor, WildcardAdditionalOptions, With,
 };
+use std::string::ToString;
+use std::vec::Vec;
 
 /// Whether a `GROUP BY` is a served shape where the clause gate is applied.
 ///
@@ -331,13 +330,13 @@ pub fn row_value_in_disjunction(fields: &[Expr], list: &[Expr]) -> Result<Expr, 
                     .iter()
                     .zip(values)
                     .map(|(field, value)| Expr::BinaryOp {
-                        left: alloc::boxed::Box::new(field.clone()),
+                        left: std::boxed::Box::new(field.clone()),
                         op: BinaryOperator::Eq,
-                        right: alloc::boxed::Box::new(value.clone()),
+                        right: std::boxed::Box::new(value.clone()),
                     })
                     .collect();
                 balanced(&BinaryOperator::And, equalities)
-                    .map(|row| Expr::Nested(alloc::boxed::Box::new(row)))
+                    .map(|row| Expr::Nested(std::boxed::Box::new(row)))
                     .ok_or_else(refusal)
             }
             _ => Err(refusal()),
@@ -354,9 +353,9 @@ fn balanced(op: &BinaryOperator, mut operands: Vec<Expr>) -> Option<Expr> {
         while let Some(left) = remaining.next() {
             pairs.push(match remaining.next() {
                 Some(right) => Expr::BinaryOp {
-                    left: alloc::boxed::Box::new(left),
+                    left: std::boxed::Box::new(left),
                     op: op.clone(),
-                    right: alloc::boxed::Box::new(right),
+                    right: std::boxed::Box::new(right),
                 },
                 None => left,
             });
@@ -762,7 +761,7 @@ pub struct ExistsPair<'a> {
 /// The refusal every violation of the bounded `EXISTS` form shares its frame
 /// with: name what the form is, then what this filter got wrong.
 fn exists_refusal(what: &str) -> CompileError {
-    CompileError::UnsupportedSql(alloc::format!(
+    CompileError::UnsupportedSql(std::format!(
         "A membership EXISTS is served in one bounded form: a single-table subquery whose \
          WHERE is one or more pair equalities (membership column against a column of the \
          subscribed table, written qualified as its table) plus exactly one comparison \
@@ -809,7 +808,7 @@ pub fn written_column<B: crate::backend::Backend, DB: DatabaseLike>(
     table_id: crate::TableId,
     column: &Ident,
 ) -> Option<crate::ColumnId> {
-    catalog::column_id_for_name::<B, DB>(
+    catalog::column_id_for_name::<B, _>(
         database,
         table_id,
         &column.value,
@@ -876,7 +875,7 @@ pub fn membership_exists_parts<'a, B: crate::backend::Backend, DB: DatabaseLike>
     }
     let member_target = written_table_name(member_name)
         .ok_or_else(|| exists_refusal("names its membership table in a form SubQL cannot read"))?;
-    let member_table = catalog::table_id_for_name::<B, DB>(database, member_target)
+    let member_table = catalog::table_id_for_name::<B, _>(database, member_target)
         .ok_or_else(|| exists_refusal("reads a membership table the catalog does not know"))?;
     let alias = match &select.from[0].relation {
         TableFactor::Table { alias, .. } => alias.as_ref().map(|alias| alias.name.value.as_str()),
@@ -907,7 +906,7 @@ pub fn membership_exists_parts<'a, B: crate::backend::Backend, DB: DatabaseLike>
                     qualifier.quote_style.is_some(),
                 )
             })
-            || catalog::table_id_for_name::<B, DB>(database, written_name_part(qualifier))
+            || catalog::table_id_for_name::<B, _>(database, written_name_part(qualifier))
                 == Some(member_table)
     };
     let member_column = |expr: &Expr| -> Option<crate::ColumnId> {
@@ -915,18 +914,18 @@ pub fn membership_exists_parts<'a, B: crate::backend::Backend, DB: DatabaseLike>
         if qualifier.is_some_and(|qualifier| !is_member_qualifier(qualifier)) {
             return None;
         }
-        written_column::<B, DB>(database, member_table, column)
+        written_column::<B, _>(database, member_table, column)
     };
     let subscribed_column = |expr: &Expr| -> Option<crate::ColumnId> {
         let (qualifier, column) = qualified_parts(expr)?;
         let qualifier = qualifier?;
         if is_member_qualifier(qualifier)
-            || catalog::table_id_for_name::<B, DB>(database, written_name_part(qualifier))
+            || catalog::table_id_for_name::<B, _>(database, written_name_part(qualifier))
                 != Some(table_id)
         {
             return None;
         }
-        written_column::<B, DB>(database, table_id, column)
+        written_column::<B, _>(database, table_id, column)
     };
     let make_pair = |member: &'a Expr, subscribed: &'a Expr| -> Option<ExistsPair<'a>> {
         let inner = member_column(member)?;
@@ -1008,7 +1007,7 @@ pub(super) fn check_membership_exists_bound<B: crate::backend::Backend, DB: Data
     table_id: crate::TableId,
     database: &DB,
 ) -> Result<Vec<crate::ColumnId>, CompileError> {
-    Ok(membership_exists_parts::<B, DB>(query, table_id, database)?
+    Ok(membership_exists_parts::<B, _>(query, table_id, database)?
         .pairs
         .into_iter()
         .map(|pair| pair.outer)
@@ -1026,9 +1025,8 @@ pub(super) fn check_membership_exists_bound<B: crate::backend::Backend, DB: Data
 mod membership_naming_tests {
     use super::membership_exists_parts;
     use crate::{catalog, CompileError};
-    use alloc::string::ToString;
-    use sql_traits::structs::ParserDB;
     use sqlparser::dialect::PostgreSqlDialect;
+    use std::string::ToString;
 
     const DDL: &str = r#"CREATE SCHEMA app;
         CREATE TABLE docs (id INT PRIMARY KEY, title TEXT, "Owner" INT, owner INT);
@@ -1056,7 +1054,7 @@ mod membership_naming_tests {
     /// quoted spelling, and the dot belongs to the name.
     #[test]
     fn a_membership_table_named_with_a_dot_resolves() {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
+        let db = crate::testdb::database(DDL);
         let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
         let subquery = exists_subquery(
             r#"SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM "my.shares" s
@@ -1072,7 +1070,7 @@ mod membership_naming_tests {
     /// A qualified, quoted membership table is named by both its parts.
     #[test]
     fn a_qualified_quoted_membership_table_resolves() {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
+        let db = crate::testdb::database(DDL);
         let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
         let subquery = exists_subquery(
             r#"SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM app."Shares" s
@@ -1089,7 +1087,7 @@ mod membership_naming_tests {
     /// verbatim as the seed's WHERE, and a call nesting a column is not.
     #[test]
     fn a_set_valued_caller_conjunct_is_the_caller_conjunct() {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
+        let db = crate::testdb::database(DDL);
         let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
         let subquery = exists_subquery(
             r#"SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM "my.shares" s
@@ -1125,7 +1123,7 @@ mod membership_naming_tests {
     /// rows is refused, since the seed read projects one subject column.
     #[test]
     fn a_row_valued_caller_conjunct_is_refused() {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
+        let db = crate::testdb::database(DDL);
         let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
         let subquery = exists_subquery(
             r#"SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM "my.shares" s
@@ -1153,7 +1151,7 @@ mod membership_naming_tests {
     /// asked for another one's.
     #[test]
     fn a_three_part_membership_name_is_refused() {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
+        let db = crate::testdb::database(DDL);
         let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
         let subquery = exists_subquery(
             r#"SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM other.app."Shares" s
@@ -1177,7 +1175,7 @@ mod membership_naming_tests {
     /// rather than by an alias, still classifies the pair's two sides.
     #[test]
     fn a_written_membership_qualifier_names_the_membership_side() {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
+        let db = crate::testdb::database(DDL);
         let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
         let subquery = exists_subquery(
             r#"SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM app."Shares"
@@ -1199,7 +1197,7 @@ mod membership_naming_tests {
     /// the change that started comparing written names.
     #[test]
     fn an_alias_hides_the_membership_relation_name() {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
+        let db = crate::testdb::database(DDL);
         let shares = catalog::table_id::<crate::backend::Postgres, _>(&db, r#""Shares""#).unwrap();
         let subquery = exists_subquery(
             r#"SELECT * FROM "Shares" WHERE EXISTS (SELECT 1 FROM app."Shares" s
@@ -1220,7 +1218,7 @@ mod membership_naming_tests {
     /// the quoting the filter wrote to name either of them.
     #[test]
     fn a_quoted_column_names_the_column_stored_quoted() {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
+        let db = crate::testdb::database(DDL);
         let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
         let quoted_owner =
             catalog::column_id::<crate::backend::Postgres, _>(&db, docs, r#""Owner""#).unwrap();
@@ -1229,7 +1227,7 @@ mod membership_naming_tests {
         assert_ne!(quoted_owner, bare_owner);
 
         for (written, expected) in [(r#""Owner""#, quoted_owner), ("owner", bare_owner)] {
-            let subquery = exists_subquery(&alloc::format!(
+            let subquery = exists_subquery(&std::format!(
                 r#"SELECT * FROM docs WHERE EXISTS (SELECT 1 FROM app."Shares" s
                    WHERE s.doc_id = docs.{written}
                      AND s.viewer = current_setting('app.user_id', true))"#
@@ -1249,7 +1247,7 @@ mod membership_naming_tests {
     /// quoted spelling, the same way its table is.
     #[test]
     fn a_membership_column_named_with_a_dot_resolves() {
-        let db = ParserDB::parse(&PostgreSqlDialect {}, DDL).unwrap();
+        let db = crate::testdb::database(DDL);
         let docs = catalog::table_id::<crate::backend::Postgres, _>(&db, "docs").unwrap();
         let shares =
             catalog::table_id::<crate::backend::Postgres, _>(&db, r#"app."Shares""#).unwrap();

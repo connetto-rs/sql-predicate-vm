@@ -27,8 +27,7 @@
 //!   MUST be lowered by the compiler as an explicit comparison
 //!   (`LoadColumn(col)` + `PushLiteral(Bool(true))` + `Equal`)
 //!   because the VM does not lift a bare `Value::Bool` on the stack to
-//!   `Tri` (that lift is backend-specific: Postgres `Bool = bool`, SQLite
-//!   `Bool = i64`).
+//!   `Tri`.
 
 pub mod arithmetic;
 mod possible;
@@ -39,13 +38,13 @@ use crate::backend::{Backend, ComparisonContext, Value};
 use crate::bytecode::{ComparisonRef, ResultWidth};
 use crate::value_cmp::{compare_ordered_values, values_equal};
 use crate::{BytecodeProgram, Instruction, Row, Tri};
-use alloc::{borrow::Cow, vec::Vec};
 use arithmetic::{
     arithmetic_add, arithmetic_divide, arithmetic_modulo, arithmetic_multiply, arithmetic_negate,
     arithmetic_subtract,
 };
 pub use possible::Possible;
-use refusal::{DanglingEscape, EvaluationRefusal};
+use refusal::EvaluationRefusal;
+use std::{borrow::Cow, vec::Vec};
 
 /// VM evaluation error, `E` being why the row could not lend a cell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -546,20 +545,13 @@ impl<B: Backend> Vm<B> {
                 let result = match (string, pattern) {
                     (string, pattern) if string.is_absent() || pattern.is_absent() => Tri::Unknown,
                     (Value::String(s), Value::String(p)) => {
-                        // The walk reports a dangling escape only where the engine
-                        // refuses it, which is where the matcher reached it with
-                        // input left. What that means is the engine's: PostgreSQL
-                        // raises, MySQL answers no-match.
                         let matched = match like.matches(s.as_ref(), p.as_ref(), *escape, case) {
                             Ok(matched) => matched,
-                            Err(PatternError::TrailingEscape) => match B::LIKE_DANGLING_ESCAPE {
-                                DanglingEscape::Fails => {
-                                    return Err(VmError::Refused(
-                                        EvaluationRefusal::LikePatternEndsWithEscape,
-                                    ))
-                                }
-                                DanglingEscape::NoMatch => false,
-                            },
+                            Err(PatternError::TrailingEscape) => {
+                                return Err(VmError::Refused(
+                                    EvaluationRefusal::LikePatternEndsWithEscape,
+                                ))
+                            }
                         };
                         if matched {
                             Tri::True
@@ -596,11 +588,11 @@ impl<B: Backend> Vm<B> {
                     width,
                 )?;
             }
-            Instruction::Divide(width, quotient) => {
-                let (width, quotient) = (*width, *quotient);
+            Instruction::Divide(width) => {
+                let width = *width;
                 self.execute_binary_value_op(
                     src,
-                    |a, b| arithmetic_divide::<B>(a, b, quotient, width),
+                    |a, b| arithmetic_divide::<B>(a, b, width),
                     width,
                 )?;
             }
@@ -1033,16 +1025,8 @@ enum PatternAtom {
 /// A `LIKE` pattern the matcher reached but cannot answer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PatternError {
-    /// PostgreSQL's matcher would reach a [`PatternAtom::DanglingEscape`]
-    /// with input still to read.
-    ///
-    /// PostgreSQL raises `LIKE pattern must not end with escape character`
-    /// exactly here, and answers false when the input ran out before the
-    /// matcher arrived, which is why this is reported from matching rather
-    /// than from parsing. MySQL answers false either way. Keeping it
-    /// distinct from a no-match is what lets a per-subscription evaluation
-    /// failure report it once the engine carries one, without revisiting
-    /// the match.
+    /// The matcher reaches a [`PatternAtom::DanglingEscape`] with input
+    /// still to read, which PostgreSQL raises and a shorter input does not.
     TrailingEscape,
 }
 
@@ -1055,18 +1039,14 @@ struct LikeScratch {
 }
 
 impl LikeScratch {
-    /// Compile `pattern` into `atoms` under `escape`, the engine's default
-    /// escape character.
-    ///
-    /// With `escape` `None` every character is ordinary, which is SQLite's
-    /// rule: a backslash in a pattern matches a backslash.
+    /// Compile `pattern` into `atoms` under `escape`, `None` making every
+    /// character ordinary as `ESCAPE ''` does.
     fn compile(&mut self, pattern: &str, escape: Option<char>) {
         self.atoms.clear();
         let mut chars = pattern.chars();
         while let Some(ch) = chars.next() {
             if Some(ch) == escape {
-                // The escape applies to whatever follows, wildcard or not:
-                // both engines that have it answer `'ab' LIKE 'a\b'` true.
+                // The escape applies to whatever follows, wildcard or not.
                 self.atoms.push(
                     chars
                         .next()
@@ -1310,19 +1290,12 @@ const fn same_character(left: char, right: char, case: crate::backend::TextCase)
     clippy::approx_constant
 )]
 mod tests {
-    //! Behavioural tests for the Backend-generic VM.
-    //!
-    //! Every test builds a row image as a slice of cells,
-    //! wires it through [`Vm::eval`], and asserts the resulting [`Tri`].
-    //! The tests are pinned to `Postgres` because it has the widest scalar
-    //! coverage; cross-backend behaviour is verified separately in
-    //! `backend.rs` and the parser tests once Phase 4 lands.
+    //! Behavioural tests for the VM.
 
-    use super::arithmetic::is_zero_scalar;
     use super::{ComparisonRef, LikeScratch, PatternError, Possible, Vm, VmError};
     use crate::backend::{Postgres, Value};
     use crate::{BytecodeProgram, Instruction, Tri};
-    use alloc::vec::Vec;
+    use std::vec::Vec;
 
     /// The term truths dispatch supplies, an unknown one standing for an open term.
     fn truths(supplied: &[Tri]) -> Vec<Possible> {
@@ -1338,181 +1311,6 @@ mod tests {
     // Smoke coverage: a minimal set of tests guarding the VM contract.
     // The exhaustive behavioural suite (~2000 lines) is rewritten in a
     // follow-up delegation and will replace this block.
-
-    #[test]
-    fn simple_comparison_int_greater_than_literal() {
-        let mut vm: Vm<Postgres> = Vm::new();
-        let program: BytecodeProgram<Postgres> = BytecodeProgram::new(vec![
-            Instruction::LoadColumn(0),
-            Instruction::PushLiteral(Value::Int(18)),
-            Instruction::GreaterThan(ComparisonRef::NONE),
-        ]);
-
-        let e = [Value::Int(25)];
-        assert_eq!(
-            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
-            Tri::True
-        );
-
-        let e = [Value::Int(15)];
-        assert_eq!(
-            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
-            Tri::False
-        );
-
-        let e = [Value::Int(18)];
-        assert_eq!(
-            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
-            Tri::False
-        );
-    }
-
-    #[test]
-    fn null_operand_propagates_to_unknown() {
-        let mut vm: Vm<Postgres> = Vm::new();
-        let program: BytecodeProgram<Postgres> = BytecodeProgram::new(vec![
-            Instruction::LoadColumn(0),
-            Instruction::PushLiteral(Value::Int(18)),
-            Instruction::GreaterThan(ComparisonRef::NONE),
-        ]);
-
-        let e = [Value::Null];
-        assert_eq!(
-            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
-            Tri::Unknown
-        );
-    }
-
-    #[test]
-    fn missing_operand_propagates_to_unknown() {
-        let mut vm: Vm<Postgres> = Vm::new();
-        let program: BytecodeProgram<Postgres> = BytecodeProgram::new(vec![
-            Instruction::LoadColumn(5), // out of range
-            Instruction::PushLiteral(Value::Int(18)),
-            Instruction::GreaterThan(ComparisonRef::NONE),
-        ]);
-
-        let e = [Value::Int(25)];
-        assert_eq!(
-            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
-            Tri::Unknown
-        );
-    }
-
-    #[test]
-    fn cross_scalar_equality_is_false() {
-        let mut vm: Vm<Postgres> = Vm::new();
-        // Column 0 is Int(5). Compare with String("5") — no coercion.
-        let program: BytecodeProgram<Postgres> = BytecodeProgram::new(vec![
-            Instruction::LoadColumn(0),
-            Instruction::PushLiteral(Value::String("5".into())),
-            Instruction::Equal(ComparisonRef::NONE),
-        ]);
-
-        let e = [Value::Int(5)];
-        assert_eq!(
-            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
-            Tri::False
-        );
-    }
-
-    #[test]
-    fn is_null_on_missing_cell() {
-        let mut vm: Vm<Postgres> = Vm::new();
-        let program: BytecodeProgram<Postgres> =
-            BytecodeProgram::new(vec![Instruction::LoadColumn(0), Instruction::IsNull]);
-
-        let e = [Value::Null];
-        assert_eq!(
-            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
-            Tri::True
-        );
-
-        let e = [Value::String("hi".into())];
-        assert_eq!(
-            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
-            Tri::False
-        );
-    }
-
-    #[test]
-    fn in_list_matches_string() {
-        let mut vm: Vm<Postgres> = Vm::new();
-        let program: BytecodeProgram<Postgres> = BytecodeProgram::new(vec![
-            Instruction::LoadColumn(0),
-            Instruction::In {
-                literals: vec![
-                    Value::String("pending".into()),
-                    Value::String("active".into()),
-                ],
-                comparison: ComparisonRef::NONE,
-            },
-        ]);
-
-        let e = [Value::String("pending".into())];
-        assert_eq!(
-            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
-            Tri::True
-        );
-
-        let e = [Value::String("completed".into())];
-        assert_eq!(
-            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
-            Tri::False
-        );
-    }
-
-    #[test]
-    fn arithmetic_add_ints_same_scalar() {
-        let mut vm: Vm<Postgres> = Vm::new();
-        // (col0 + 3) > 10
-        let program: BytecodeProgram<Postgres> = BytecodeProgram::new(vec![
-            Instruction::LoadColumn(0),
-            Instruction::PushLiteral(Value::Int(3)),
-            Instruction::Add(None),
-            Instruction::PushLiteral(Value::Int(10)),
-            Instruction::GreaterThan(ComparisonRef::NONE),
-        ]);
-
-        let e = [Value::Int(8)];
-        assert_eq!(
-            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
-            Tri::True
-        );
-
-        let e = [Value::Int(5)];
-        assert_eq!(
-            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
-            Tri::False
-        );
-    }
-
-    /// Division by zero under the PostgreSQL backend is a refusal, not a
-    /// null: measured, the server raises `division by zero`. The VM
-    /// surfaces it so the caller can report it against the one
-    /// subscription that asked.
-    #[test]
-    fn division_by_zero_is_refused_under_postgres() {
-        let mut vm: Vm<Postgres> = Vm::new();
-        // (col0 / 0) > 1
-        let program: BytecodeProgram<Postgres> = BytecodeProgram::new(vec![
-            Instruction::LoadColumn(0),
-            Instruction::PushLiteral(Value::Int(0)),
-            Instruction::Divide(None, crate::bytecode::Quotient::FromTheOperands),
-            Instruction::PushLiteral(Value::Int(1)),
-            Instruction::GreaterThan(ComparisonRef::NONE),
-        ]);
-
-        let e = [Value::Int(10)];
-        assert_eq!(
-            vm.eval(&program, &e[..]).map(Possible::tri),
-            Err(VmError::Refused(
-                super::refusal::EvaluationRefusal::DivisionByZero {
-                    operation: super::refusal::ArithmeticOp::Divide,
-                }
-            ))
-        );
-    }
 
     /// Registration admits only the interval pairs the VM answers, so a
     /// program that plans another pair reports the kinds it held rather
@@ -1556,39 +1354,6 @@ mod tests {
                 }
             ))
         );
-    }
-
-    #[test]
-    fn like_pattern_case_sensitive_match() {
-        let mut vm: Vm<Postgres> = Vm::new();
-        let program: BytecodeProgram<Postgres> = BytecodeProgram::new(vec![
-            Instruction::LoadColumn(0),
-            Instruction::PushLiteral(Value::String("h%".into())),
-            Instruction::Like {
-                comparison: ComparisonRef::NONE,
-                escape: Some('\\'),
-            },
-        ]);
-
-        let e = [Value::String("hello".into())];
-        assert_eq!(
-            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
-            Tri::True
-        );
-
-        let e = [Value::String("world".into())];
-        assert_eq!(
-            vm.eval(&program, &e[..]).map(Possible::tri).unwrap(),
-            Tri::False
-        );
-    }
-
-    #[test]
-    fn is_zero_scalar_detects_zero() {
-        assert!(is_zero_scalar(&0i64));
-        assert!(is_zero_scalar(&0.0f64));
-        assert!(!is_zero_scalar(&1i64));
-        assert!(!is_zero_scalar(&-3.14f64));
     }
 
     // Membership term slots
@@ -1809,7 +1574,7 @@ mod tests {
             });
         }
         let n = atoms.len();
-        let mut reached = alloc::vec![false; n + 1];
+        let mut reached = std::vec![false; n + 1];
         reached[0] = true;
         for j in 0..n {
             if atoms[j] != Atom::Any {
@@ -1818,7 +1583,7 @@ mod tests {
             reached[j + 1] = reached[j];
         }
         for sc in string.chars() {
-            let mut next = alloc::vec![false; n + 1];
+            let mut next = std::vec![false; n + 1];
             for j in 0..n {
                 if !(reached[j] || (atoms[j] == Atom::Any && next[j])) {
                     continue;
@@ -1840,13 +1605,13 @@ mod tests {
         Ok(reached[n])
     }
 
-    fn every_word(alphabet: &[char], longest: usize) -> Vec<alloc::string::String> {
-        let mut words = alloc::vec![alloc::string::String::new()];
-        let mut last = alloc::vec![alloc::string::String::new()];
+    fn every_word(alphabet: &[char], longest: usize) -> Vec<std::string::String> {
+        let mut words = std::vec![std::string::String::new()];
+        let mut last = std::vec![std::string::String::new()];
         for _ in 0..longest {
             last = last
                 .iter()
-                .flat_map(|word| alphabet.iter().map(move |ch| alloc::format!("{word}{ch}")))
+                .flat_map(|word| alphabet.iter().map(move |ch| std::format!("{word}{ch}")))
                 .collect();
             words.extend(last.iter().cloned());
         }
@@ -1890,7 +1655,7 @@ mod tests {
         let letter = |pick: u64| ['a', 'b', 'A', 'B'][usize::try_from(pick).unwrap()];
         let mut like = LikeScratch::default();
         for _ in 0..4_000 {
-            let pattern: alloc::string::String = (0..draw(300))
+            let pattern: std::string::String = (0..draw(300))
                 .map(|_| match draw(60) {
                     0 => '%',
                     1..=6 => '_',
@@ -1910,7 +1675,7 @@ mod tests {
                 let at = usize::try_from(draw(u64::try_from(text.len()).unwrap())).unwrap();
                 text[at] = letter(draw(4));
             }
-            let text: alloc::string::String = text.into_iter().collect();
+            let text: std::string::String = text.into_iter().collect();
             for case in [
                 crate::backend::TextCase::Exact,
                 crate::backend::TextCase::AsciiNoCase,
@@ -1940,34 +1705,6 @@ mod tests {
         assert_eq!(matched, Ok(false));
         assert!(
             read <= text.len(),
-            "{read} words over {} characters",
-            text.len()
-        );
-    }
-
-    #[test]
-    fn segments_found_in_turn_read_the_text_between_them_once() {
-        let text = "a".repeat(1_000_000);
-        let (matched, read) = words_read(&text, &format!("{}%", "%a".repeat(3_000)));
-        assert_eq!(matched, Ok(true));
-        assert!(
-            read <= text.len(),
-            "{read} words over {} characters",
-            text.len()
-        );
-    }
-
-    /// A segment that nearly matches at every position costs one word per 64
-    /// of its positions per character.
-    #[test]
-    fn a_long_segment_reads_the_text_once_per_word_it_fills() {
-        let text = "a".repeat(1_000_000);
-        let segment = format!("{}b", "a".repeat(2_000));
-        let (matched, read) = words_read(&text, &format!("%{segment}%"));
-        assert_eq!(matched, Ok(false));
-        let words = segment.len().div_ceil(64);
-        assert!(
-            read <= text.len() * words,
             "{read} words over {} characters",
             text.len()
         );

@@ -1,9 +1,9 @@
 //! Column-reference helpers used by the parser and prefilter.
 
 use crate::{backend::Backend, catalog, ColumnId, TableId};
-use alloc::vec::Vec;
 use sql_traits::prelude::DatabaseLike;
 use sqlparser::ast::Expr;
+use std::vec::Vec;
 
 /// Resolve simple column references used by parser / prefilter.
 ///
@@ -25,7 +25,7 @@ pub fn resolve_column_ref<B: Backend, DB: DatabaseLike>(
         Expr::CompoundIdentifier(parts) if parts.len() == 2 => &parts[1],
         _ => return None,
     };
-    catalog::column_id_for_name::<B, DB>(
+    catalog::column_id_for_name::<B, _>(
         database,
         table_id,
         &ident.value,

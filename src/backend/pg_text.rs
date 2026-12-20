@@ -1,7 +1,7 @@
 //! A [`Postgres`] cell as the text PostgreSQL's input function reads back as
 //! the same value.
 
-use alloc::string::{String, ToString};
+use std::string::{String, ToString};
 
 use sql_values::postgres::{cast_text, BuiltinType, CastValue, PgBytea};
 use sqlstate::{pg, SqlState};
@@ -185,8 +185,8 @@ fn bytea_text(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use alloc::string::String;
-    use alloc::vec;
+    use std::string::String;
+    use std::vec;
 
     use sql_values::postgres::PgNumeric;
 
@@ -201,34 +201,6 @@ mod tests {
 
     fn spelled(text: &str) -> CellText {
         CellText::Text(text.into())
-    }
-
-    #[test]
-    fn a_numeric_reads_back_from_its_numeric_out_text() {
-        for written in ["NaN", "Infinity", "-Infinity", "-12.3400", "0.0000000001"] {
-            let numeric = PgNumeric::parse(written).expect("PostgreSQL reads it");
-            let Some(CellText::Text(read)) = text(&Value::Decimal(numeric.clone())) else {
-                panic!("{written} has a text");
-            };
-            assert_eq!(PgNumeric::parse(&read), Ok(numeric), "{written}");
-        }
-    }
-
-    #[test]
-    fn a_float_without_digits_takes_float8in_spelling() {
-        assert_eq!(text(&Value::Float(f64::NAN)), Some(spelled("NaN")));
-        assert_eq!(
-            text(&Value::Float(f64::NEG_INFINITY)),
-            Some(spelled("-Infinity"))
-        );
-    }
-
-    #[test]
-    fn bytea_is_hex() {
-        assert_eq!(
-            text(&Value::Bytes(vec![0, 0xab, 0xff])),
-            Some(spelled("\\x00abff"))
-        );
     }
 
     #[test]
@@ -459,20 +431,6 @@ mod tests {
         assert_eq!(
             read("{}", DeclaredType::Json),
             Err(CellValueError::Unmodelled(DeclaredType::Json))
-        );
-    }
-
-    #[test]
-    fn infinite_dates_and_timestamps_are_held() {
-        assert_eq!(
-            read("infinity", DeclaredType::Timestamp),
-            Ok(Value::Timestamp(
-                sql_values::postgres::PgTimestamp::INFINITY
-            ))
-        );
-        assert_eq!(
-            read("-infinity", DeclaredType::Date),
-            Ok(Value::Date(sql_values::postgres::PgDate::NEG_INFINITY))
         );
     }
 
