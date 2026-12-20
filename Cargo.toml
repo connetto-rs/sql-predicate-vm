@@ -17,6 +17,7 @@ sql-traits = { git = "https://github.com/connetto-rs/sql-traits", branch = "main
 sql-values = { git = "https://github.com/connetto-rs/sql-values", branch = "main", default-features = false, features = ["decimal", "serde"] }
 sqlparser-canonicalize = { git = "https://github.com/connetto-rs/sqlparser-canonicalize", branch = "main" }
 sqlparser-expr-eval = { git = "https://github.com/connetto-rs/sqlparser-expr-eval", branch = "main" }
+pg_diesel = { git = "https://github.com/connetto-rs/pg_diesel", branch = "main", default-features = false, features = ["postgres-18"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 postgres-jsonb-canonical = "0.1.0"
@@ -27,7 +28,8 @@ thiserror = "2.0"
 postcard = { version = "1.1", default-features = false, features = ["use-std"] }
 
 [dev-dependencies]
-postgres = "0.19"
+pg_diesel = { git = "https://github.com/connetto-rs/pg_diesel", branch = "main", default-features = false, features = ["postgres-18", "test-support"] }
+diesel = { version = "2.4", default-features = false, features = ["postgres"] }
 proptest = "1"
 
 [features]
@@ -61,8 +63,9 @@ multiple_crate_versions = "allow"
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
-# sql-traits follows sqlparser at main, so this crate does too for their types to unify.
+# sql-traits follows sqlparser at main, so this crate does too for their types to unify, and pg_diesel builds on diesel main.
 [patch.crates-io]
+diesel = { git = "https://github.com/diesel-rs/diesel", branch = "main" }
 sqlparser = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main" }
 sqlparser_derive = { git = "https://github.com/apache/datafusion-sqlparser-rs", branch = "main" }
 

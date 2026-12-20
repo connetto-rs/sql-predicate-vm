@@ -12,7 +12,7 @@ use crate::backend::{Backend, ScalarFamily};
 use crate::bytecode::ComparisonRef;
 use crate::literals::SqlLiteralParse;
 use crate::{BytecodeProgram, ColumnId, Instruction, TableId};
-use sql_traits::prelude::DatabaseLike;
+use pg_diesel::PgDieselDatabase;
 use sqlparser::ast::Expr;
 use sqlparser_canonicalize::{CanonicalizeError, Canonicalizer};
 use std::format;
@@ -180,10 +180,10 @@ pub struct Compiled<B: Backend> {
 /// # Errors
 ///
 /// [`CompileError`] naming why the VM does not cover the condition.
-pub fn compile<B, DB: DatabaseLike>(
+pub fn compile<B>(
     condition: &Expr,
     table_id: TableId,
-    database: &DB,
+    database: &PgDieselDatabase,
     dialect: &B::Dialect,
 ) -> Result<Compiled<B>, CompileError>
 where
@@ -191,7 +191,7 @@ where
 {
     let canonicalizer = Canonicalizer::new(dialect);
     let (program, terms) =
-        expression::compile_expression::<B, _>(condition, table_id, database, &canonicalizer)?;
+        expression::compile_expression::<B>(condition, table_id, database, &canonicalizer)?;
     Ok(Compiled { program, terms })
 }
 
@@ -272,18 +272,18 @@ impl<B: Backend> Compiling<B> {
     ///
     /// Facts are deduplicated by value: two columns declaring the same type
     /// and collation compare the same way, so they share a slot.
-    fn intern_comparison<DB: DatabaseLike>(
+    fn intern_comparison(
         &mut self,
         expr: &Expr,
         table_id: TableId,
-        database: &DB,
+        database: &PgDieselDatabase,
     ) -> Option<u16> {
-        let column = crate::literals::resolve_column_ref::<B, _>(
+        let column = crate::literals::resolve_column_ref::<B>(
             crate::literals::value_column(expr),
             table_id,
             database,
         )?;
-        let facts = crate::catalog::column_comparison::<B, _>(database, table_id, column)?;
+        let facts = crate::catalog::column_comparison::<B>(database, table_id, column)?;
         if let Some(slot) = self.comparisons.iter().position(|held| *held == facts) {
             return u16::try_from(slot).ok();
         }
@@ -307,12 +307,12 @@ impl<B: Backend> Compiling<B> {
     ///   cannot reproduce, which the backend decides per operation. A
     ///   locale ordering and a case-insensitive equality are both in that
     ///   set, and answering them by byte would answer wrongly.
-    fn comparison_for<DB: DatabaseLike>(
+    fn comparison_for(
         &mut self,
         left: &Expr,
         right: &Expr,
         table_id: TableId,
-        database: &DB,
+        database: &PgDieselDatabase,
         operation: crate::backend::TextOperation,
     ) -> Result<ComparisonRef, CompileError> {
         use crate::backend::TextOperation;
@@ -321,14 +321,14 @@ impl<B: Backend> Compiling<B> {
         let mut columns = std::vec::Vec::with_capacity(2);
         let mut kinds = std::vec::Vec::with_capacity(2);
         for side in [left, right] {
-            let Some(column) = crate::literals::resolve_column_ref::<B, _>(
+            let Some(column) = crate::literals::resolve_column_ref::<B>(
                 crate::literals::value_column(side),
                 table_id,
                 database,
             ) else {
                 // Arithmetic over a column carries that column's kind.
                 if let Some(kind) =
-                    expression::nested_column_scalar_of::<B, _>(side, table_id, database, 0)
+                    expression::nested_column_scalar_of::<B>(side, table_id, database, 0)
                         .and_then(|kind| kind.family())
                 {
                     kinds.push(kind);
@@ -454,13 +454,13 @@ impl<B: Backend> Compiling<B> {
 
     /// The family `column` compares in. sql-traits gives an enumerated
     /// type no family, and its label compares as text.
-    fn compared_family<DB: DatabaseLike>(
-        database: &DB,
+    fn compared_family(
+        database: &PgDieselDatabase,
         table_id: TableId,
         column: ColumnId,
     ) -> Option<crate::backend::ScalarFamily> {
         crate::catalog::column_scalar_family(database, table_id, column).or_else(|| {
-            crate::catalog::column_scalar_kind::<B, _>(database, table_id, column)
+            crate::catalog::column_scalar_kind::<B>(database, table_id, column)
                 .and_then(|kind| kind.declared_type())
                 .filter(|declared| *declared == crate::backend::DeclaredType::Enum)
                 .map(crate::backend::DeclaredType::family)

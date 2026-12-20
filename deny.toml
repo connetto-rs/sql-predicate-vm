@@ -19,6 +19,7 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-git = [
     "https://github.com/apache/datafusion-sqlparser-rs",
+    "https://github.com/connetto-rs/pg_diesel",
     "https://github.com/connetto-rs/sql-traits",
     "https://github.com/connetto-rs/sql-values",
     "https://github.com/connetto-rs/sqlparser-canonicalize",
@@ -26,6 +27,7 @@ allow-git = [
     "https://github.com/connetto-rs/sqlparser-plpgsql",
     "https://github.com/connetto-rs/sqlparser-plpgsql-dataflow",
     "https://github.com/connetto-rs/sqlparser-walk",
+    "https://github.com/diesel-rs/diesel",
 ]
 
 [advisories]

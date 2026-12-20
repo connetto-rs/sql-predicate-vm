@@ -11,7 +11,7 @@ use crate::backend::{
     ScalarFamily, TextWidth, Value, ValueKind, ValueKindOf,
 };
 use crate::{CompileError, NotServed};
-use sql_traits::prelude::DatabaseLike;
+use pg_diesel::PgDieselDatabase;
 use sql_values::postgres::PgJsonb;
 use sqlparser::ast::Value as SqlValue;
 use std::string::{String, ToString};
@@ -124,21 +124,21 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> SqlLiteralParse for Postg
 
     const FOLDS_CONSTANTS: bool = true;
 
-    fn typed_constant<DB: DatabaseLike>(
+    fn typed_constant(
         constant: &sqlparser::ast::Expr,
-        database: &DB,
+        database: &PgDieselDatabase,
     ) -> Result<super::TypedConstant<Self>, CompileError> {
-        super::typed_constant::postgres::<V, _>(constant, database)
+        super::typed_constant::postgres::<V>(constant, database)
     }
 
-    fn constant_elements<DB: DatabaseLike>(
+    fn constant_elements(
         constant: &sqlparser::ast::Expr,
-        database: &DB,
+        database: &PgDieselDatabase,
     ) -> Result<super::ConstantElements<Self>, CompileError> {
-        super::typed_constant::postgres_elements::<V, _>(constant, database)
+        super::typed_constant::postgres_elements::<V>(constant, database)
     }
 
-    fn folds_constant<DB: DatabaseLike>(constant: &sqlparser::ast::Expr, database: &DB) -> bool {
+    fn folds_constant(constant: &sqlparser::ast::Expr, database: &PgDieselDatabase) -> bool {
         super::typed_constant::folds(constant, database)
     }
 }

@@ -32,6 +32,7 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: sudo apt-get update && sudo apt-get install -y libpq-dev
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
       # Default features too: feature-gated code can be dead here while the all-features run stays clean.
@@ -60,39 +61,19 @@ jobs:
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest
+      - name: Install PostgreSQL 18 for the test cluster pool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpq-dev postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          echo 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcluster.conf > /dev/null
+          sudo apt-get install -y --no-install-recommends postgresql-18=18.7-1.pgdg26.04+5
       - run: cargo nextest run --release --locked --no-fail-fast ${{ matrix.features.args }}
-      - run: cargo test --doc --release --locked ${{ matrix.features.args }}
-
-  postgres-answers:
-    name: recorded answers (PostgreSQL 18)
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    services:
-      postgres:
-        image: postgres:18
         env:
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 30
-    env:
-      SQL_PREDICATE_VM_POSTGRES_URL: host=localhost port=5432 user=postgres
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: nextest
-      - run: cargo nextest run --release --locked --test postgres_answers --run-ignored only
+          PG_DIESEL_TESTDB_BIN: /usr/lib/postgresql/18/bin
+      - run: cargo test --doc --release --locked ${{ matrix.features.args }}
+        env:
+          PG_DIESEL_TESTDB_BIN: /usr/lib/postgresql/18/bin
 
   docs:
     name: docs
@@ -108,6 +89,7 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: sudo apt-get update && sudo apt-get install -y libpq-dev
       - run: cargo doc --no-deps --all-features --locked
 
   coverage:
@@ -126,7 +108,16 @@ jobs:
         with:
           tool: cargo-llvm-cov,nextest
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Install PostgreSQL 18 for the test cluster pool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpq-dev postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          echo 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcluster.conf > /dev/null
+          sudo apt-get install -y --no-install-recommends postgresql-18=18.7-1.pgdg26.04+5
       - run: cargo llvm-cov nextest --all-features --locked --no-fail-fast --codecov --output-path codecov.json
+        env:
+          PG_DIESEL_TESTDB_BIN: /usr/lib/postgresql/18/bin
       - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           files: codecov.json
