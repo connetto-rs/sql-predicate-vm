@@ -857,7 +857,6 @@ where
                         | BinaryOperator::Multiply
                         | BinaryOperator::Divide
                         | BinaryOperator::Modulo => {
-                            refuse_null_arithmetic::<B>(&[left, right])?;
                             refuse_non_numeric_operand::<B>(left, table_id, database, depth)?;
                             refuse_non_numeric_operand::<B>(right, table_id, database, depth)?;
                             refuse_mixed_arithmetic::<B>(
@@ -1021,7 +1020,6 @@ where
                 )?,
                 None => ComparisonRef::new(out.intern_comparison(expr, table_id, database), None),
             };
-            out.check_enumerated_items(comparison, list)?;
             out.push(Instruction::In {
                 literals,
                 comparison,
@@ -1192,7 +1190,6 @@ where
                     // Unary + emits nothing over a number.
                 }
                 UnaryOperator::Minus => {
-                    refuse_null_arithmetic::<B>(&[inner])?;
                     if !super::temporal_arithmetic::is_interval::<B>(
                         inner, table_id, database, depth,
                     ) {
@@ -1564,30 +1561,6 @@ fn refuse_non_numeric_operand<B: Backend>(
             "arithmetic is served over numbers only".to_string(),
         ))
     }
-}
-
-/// Refuse arithmetic whose every operand is `NULL`, which has no operand type
-/// to pick an operator by.
-fn refuse_null_arithmetic<B: Backend>(operands: &[&Expr]) -> Result<(), CompileError> {
-    fn is_null(operand: &Expr) -> bool {
-        match operand {
-            Expr::Nested(inner) => is_null(inner),
-            Expr::Value(ValueWithSpan {
-                value: SqlValue::Null,
-                ..
-            }) => true,
-            _ => false,
-        }
-    }
-    if operands.iter().all(|operand| is_null(operand)) {
-        return Err(CompileError::RefusedByEngine {
-            engine: core::any::type_name::<B>(),
-            reason: "arithmetic over `NULL` alone has no operand type to pick an operator by, \
-                     and the engine answers `operator is not unique`"
-                .to_string(),
-        });
-    }
-    Ok(())
 }
 
 /// Refuse arithmetic whose operands carry two kinds, which PostgreSQL widens
