@@ -319,10 +319,10 @@ mod tests {
                 engine: "PostgreSQL",
                 reason,
             }) => reason
-                .split_once("SQLSTATE ")
-                .and_then(|(_, code)| code.get(..5))
+                .strip_prefix("it raises SQLSTATE ")
+                .and_then(|code| code.get(..5))
                 .and_then(|code| code.parse().ok())
-                .unwrap_or_else(|| panic!("{condition} is refused naming no SQLSTATE, {reason}")),
+                .expect("the refusal names its SQLSTATE"),
             other => panic!("{condition} raises, compiled to {other:?}"),
         }
     }
