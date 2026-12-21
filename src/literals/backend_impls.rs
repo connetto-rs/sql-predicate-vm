@@ -141,6 +141,14 @@ impl<V: postgres_jsonb_canonical::PgVersion + 'static> SqlLiteralParse for Postg
     fn folds_constant(constant: &sqlparser::ast::Expr, database: &PgDieselDatabase) -> bool {
         super::typed_constant::folds(constant, database)
     }
+
+    fn refuse_while_parsing(
+        condition: &sqlparser::ast::Expr,
+        table_id: crate::TableId,
+        database: &PgDieselDatabase,
+    ) -> Result<(), CompileError> {
+        crate::compile::parse_refusal::postgres(condition, table_id, database)
+    }
 }
 
 /// A quoted literal as PostgreSQL's input function for `family` reads it, at

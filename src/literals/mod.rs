@@ -130,6 +130,22 @@ pub trait SqlLiteralParse: Backend + Sized {
         let _ = (constant, database);
         false
     }
+
+    /// Refuses `condition`, read against the table `table_id` of `database`,
+    /// when this engine raises an error parsing it whatever the rows.
+    ///
+    /// # Errors
+    ///
+    /// [`CompileError::RefusedByEngine`] naming the error, which by default
+    /// no condition is refused with.
+    fn refuse_while_parsing(
+        condition: &sqlparser::ast::Expr,
+        table_id: crate::TableId,
+        database: &PgDieselDatabase,
+    ) -> Result<(), CompileError> {
+        let _ = (condition, table_id, database);
+        Ok(())
+    }
 }
 
 /// Parse a literal targeting a custom type: read it at the type's carrier

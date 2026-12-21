@@ -614,18 +614,8 @@ const CASES: &[Case] = &[
 /// Typed constants whose cast PostgreSQL raises on, each with the SQLSTATE it
 /// raises.
 const RAISING: &[Case] = &[
-    case("i = CAST('abc' AS integer)", &[], Raises("22P02")),
-    case("dt = DATE 'nope'", &[], Raises("22007")),
-    case("j = '\"\\u0000\"'::jsonb", &[], Raises("22P05")),
-    case("j = '{'::jsonb", &[], Raises("22P02")),
     case("sm = CAST(40000 AS smallint)", &[], Raises("22003")),
-    case(
-        "d = CAST('1e400' AS double precision)",
-        &[],
-        Raises("22003"),
-    ),
     case("n = CAST(123.45 AS numeric(3,1))", &[], Raises("22003")),
-    case("n = CAST('1e131072' AS numeric)", &[], Raises("22003")),
     case(
         "i = CAST(CAST('NaN' AS numeric) AS integer)",
         &[],
@@ -636,22 +626,6 @@ const RAISING: &[Case] = &[
         &[],
         Raises("0A000"),
     ),
-    case("dt = DATE '2026-13-01'", &[], Raises("22008")),
-    case(
-        "ts = TIMESTAMP '294277-01-01 00:00:00'",
-        &[],
-        Raises("22008"),
-    ),
-    case(
-        "iv = CAST('178956971 years' AS interval)",
-        &[],
-        Raises("22008"),
-    ),
-    case(
-        "iv = CAST('2147483648 days' AS interval)",
-        &[],
-        Raises("22015"),
-    ),
     case(
         "tm = CAST(CAST('infinity' AS interval) AS time)",
         &[],
@@ -661,11 +635,6 @@ const RAISING: &[Case] = &[
         "ts = CAST(DATE '5874897-01-01' AS timestamp)",
         &[],
         Raises("22008"),
-    ),
-    case(
-        "b = CAST(CAST('t' AS boolean) AS bigint)",
-        &[],
-        Raises("42846"),
     ),
     case("i = CAST('\"a\"'::jsonb AS integer)", &[], Raises("22023")),
     case(
@@ -720,11 +689,6 @@ const ROUTED: &[Case] = &[
     case("lower(s) = 'a'", &[("s", "A")], True),
     case("s || 'x' = 'ax'", &[("s", "a")], True),
     case("i IN (SELECT 1)", &[("i", "1")], True),
-    case(
-        "s = ANY(CAST(NULL AS integer[]))",
-        &[("s", "1")],
-        Raises("42883"),
-    ),
     case("(i = 1) = bo", &[("i", "1"), ("bo", "t")], True),
     case("bo = (i = 1)", &[("i", "1"), ("bo", "t")], True),
     case("(i = 1) IN (true)", &[("i", "1")], True),
@@ -758,13 +722,12 @@ const ROUTED: &[Case] = &[
     case("n % 2 = 1", &[("n", "3")], True),
 ];
 
-/// Conditions PostgreSQL raises on for every row, which the VM does not
-/// compile.
-const REFUSED: &[Case] = &[
+const REFUSED_WHILE_PARSING: &[Case] = &[
     case("i <=> 1", &[("i", "1")], Raises("42883")),
     case("e LIKE 'o%'", &[("e", "ok")], Raises("42883")),
     case("e = s", &[("e", "ok"), ("s", "ok")], Raises("42883")),
     case("e = 'nope'", &[("e", "ok")], Raises("22P02")),
+    case("e IN ('sad', 'nope')", &[("e", "ok")], Raises("22P02")),
     case("i AND bo", &[("i", "1"), ("bo", "t")], Raises("42804")),
     case("bo AND i", &[("i", "1"), ("bo", "t")], Raises("42804")),
     case("i OR bo", &[("i", "1"), ("bo", "t")], Raises("42804")),
@@ -835,6 +798,89 @@ const REFUSED: &[Case] = &[
         &[("i", "1")],
         Raises("22P02"),
     ),
+    case("(i = 1) LIKE 'a'", &[("i", "1")], Raises("42883")),
+    case("i LIKE 'a'", &[("i", "1")], Raises("42883")),
+    case(
+        "s = ANY(CAST(NULL AS integer[]))",
+        &[("s", "1")],
+        Raises("42883"),
+    ),
+    case("i = CAST('abc' AS integer)", &[], Raises("22P02")),
+    case("dt = DATE 'nope'", &[], Raises("22007")),
+    case("j = '\"\\u0000\"'::jsonb", &[], Raises("22P05")),
+    case("j = '{'::jsonb", &[], Raises("22P02")),
+    case(
+        "d = CAST('1e400' AS double precision)",
+        &[],
+        Raises("22003"),
+    ),
+    case("n = CAST('1e131072' AS numeric)", &[], Raises("22003")),
+    case("dt = DATE '2026-13-01'", &[], Raises("22008")),
+    case(
+        "ts = TIMESTAMP '294277-01-01 00:00:00'",
+        &[],
+        Raises("22008"),
+    ),
+    case(
+        "iv = CAST('178956971 years' AS interval)",
+        &[],
+        Raises("22008"),
+    ),
+    case(
+        "iv = CAST('2147483648 days' AS interval)",
+        &[],
+        Raises("22015"),
+    ),
+    case(
+        "b = CAST(CAST('t' AS boolean) AS bigint)",
+        &[],
+        Raises("42846"),
+    ),
+    case("b > 0 OR ('1' + '2') = 3", &[], Raises("42725")),
+    case("b > 0 OR 1 = TRUE", &[], Raises("42883")),
+    case("b > 0 OR dt + b > dt", &[], Raises("42883")),
+    case(
+        "s = 'a' OR (tz > '2024-01-01' AND (NULL + NULL) IS NULL)",
+        &[],
+        Raises("42725"),
+    ),
+    case(
+        "(timestamptz '2024-01-31 23:00:00+00' IS NOT NULL) OR ((NULL + NULL) IS NULL)",
+        &[],
+        Raises("42725"),
+    ),
+    case(
+        "(timestamptz '2024-01-31 23:00:00+00' IS NOT NULL) OR (1 = TRUE)",
+        &[],
+        Raises("42883"),
+    ),
+    case(
+        "(timestamptz '2024-01-31 23:00:00+00' IS NOT NULL) OR (b = 'abc')",
+        &[],
+        Raises("22P02"),
+    ),
+    case("b > 0 OR length(b) = 1", &[], Raises("42883")),
+    case("b > 0 OR upper(b) = 'A'", &[], Raises("42883")),
+    case("b > 0 OR nonexistent_function(b) = 1", &[], Raises("42883")),
+    case("b > 0 OR s LIKE 1", &[], Raises("42883")),
+    case("b > 0 OR -s = 'a'", &[], Raises("42883")),
+    case("b > 0 OR (b, s) = (1, 2)", &[], Raises("42883")),
+    case("b > 0 OR b::date IS NULL", &[], Raises("42846")),
+    case("b > 0 OR tz + INTERVAL 'x' > tz", &[], Raises("22007")),
+    case(
+        "CASE WHEN b > 0 THEN 1 ELSE 'x' END = 1",
+        &[],
+        Raises("22P02"),
+    ),
+    case("COALESCE(b, 'x') = 1", &[], Raises("22P02")),
+    case("COALESCE(b, TRUE) = 1", &[], Raises("42804")),
+    case("bo OR b", &[], Raises("42804")),
+    case("b > 0 OR b", &[], Raises("42804")),
+];
+
+/// Conditions PostgreSQL raises on for every row, which the VM does not
+/// compile.
+const REFUSED: &[Case] = &[
     case("COALESCE(zz, i) = 1", &[("i", "1")], Raises("42703")),
     case("zz = 1", &[], Raises("42703")),
     case("t.zz = 1", &[], Raises("42703")),
@@ -846,8 +892,6 @@ const REFUSED: &[Case] = &[
     case("zz IS TRUE", &[], Raises("42703")),
     case("NOT zz", &[], Raises("42703")),
     case("zz = current_setting('app.a')", &[], Raises("42703")),
-    case("(i = 1) LIKE 'a'", &[("i", "1")], Raises("42883")),
-    case("i LIKE 'a'", &[("i", "1")], Raises("42883")),
     case("s LIKE 'a' ESCAPE s", &[("s", "a")], Raises("22025")),
     case("s LIKE 'a' ESCAPE 'ab'", &[("s", "a")], Raises("22025")),
 ];
@@ -1286,6 +1330,32 @@ fn a_condition_postgresql_raises_on_for_every_row_is_not_compiled() {
 }
 
 #[test]
+fn a_condition_postgresql_refuses_while_parsing_is_refused_with_its_sqlstate() {
+    let database = database();
+    let wrong = REFUSED_WHILE_PARSING
+        .iter()
+        .filter_map(|case| {
+            let Raises(expected) = case.answer else {
+                panic!("{} records no SQLSTATE", case.condition);
+            };
+            match compiled(case.condition, &database) {
+                Err(CompileError::RefusedByEngine {
+                    engine: "PostgreSQL",
+                    reason,
+                }) if reason.contains(&format!("SQLSTATE {expected} ")) => None,
+                Err(error) => Some(format!("{}: {error:?}", case.condition)),
+                Ok(_) => Some(format!("{}: compiled", case.condition)),
+            }
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        wrong.is_empty(),
+        "refused otherwise than PostgreSQL:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
 fn a_condition_the_vm_leaves_to_postgresql_is_refused_or_answered_alike() {
     let database = database();
     let mut vm = Vm::<Postgres>::new();
@@ -1441,6 +1511,7 @@ fn recorded_answers_are_postgresql_answers() {
         .iter()
         .chain(ROUTED)
         .chain(RAISING)
+        .chain(REFUSED_WHILE_PARSING)
         .chain(REFUSED)
         .filter_map(|case| {
             let (names, cells): (Vec<_>, Vec<_>) = case.cells.iter().copied().unzip();

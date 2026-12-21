@@ -5,6 +5,7 @@
 //! naming why, at compile time, so evaluation never meets it.
 
 mod expression;
+pub(crate) mod parse_refusal;
 pub mod shape;
 mod temporal_arithmetic;
 
@@ -39,7 +40,7 @@ pub enum CompileError {
         reason: String,
     },
     /// The engine raises an error folding a typed constant of the condition,
-    /// as PostgreSQL raises `22P02` for `CAST('abc' AS integer)`.
+    /// as PostgreSQL raises `22003` for `CAST(40000 AS smallint)`.
     #[error("{engine} raises SQLSTATE {sqlstate} folding {constant}")]
     ConstantRaises {
         /// Which engine raises it.
@@ -189,6 +190,7 @@ pub fn compile<B>(
 where
     B: Backend + SqlLiteralParse,
 {
+    B::refuse_while_parsing(condition, table_id, database)?;
     let canonicalizer = Canonicalizer::new(dialect);
     let (program, terms) =
         expression::compile_expression::<B>(condition, table_id, database, &canonicalizer)?;
@@ -432,24 +434,7 @@ impl<B: Backend> Compiling<B> {
                 ));
             }
         };
-        Self::check_labels(context.labels(), [left, right])?;
         Ok(reference.with_text(Some(rule)))
-    }
-
-    /// Refuses an item of `items` that is none of the labels of the
-    /// enumerated type `comparison` reads, as [`Self::comparison_for`]
-    /// refuses one compared item.
-    pub(super) fn check_enumerated_items(
-        &self,
-        comparison: ComparisonRef,
-        items: &[Expr],
-    ) -> Result<(), CompileError> {
-        let labels = [comparison.left, comparison.right]
-            .into_iter()
-            .flatten()
-            .filter_map(|slot| self.comparisons.get(usize::from(slot)))
-            .find_map(|facts| facts.labels.as_deref());
-        Self::check_labels(labels, items)
     }
 
     /// The family `column` compares in. sql-traits gives an enumerated
@@ -465,36 +450,6 @@ impl<B: Backend> Compiling<B> {
                 .filter(|declared| *declared == crate::backend::DeclaredType::Enum)
                 .map(crate::backend::DeclaredType::family)
         })
-    }
-
-    /// Refuses a string literal among `sides` that is none of an
-    /// enumerated type's `labels`, a statement the engine answers with
-    /// `invalid input value for enum`.
-    fn check_labels<'side>(
-        labels: Option<&[std::string::String]>,
-        sides: impl IntoIterator<Item = &'side Expr>,
-    ) -> Result<(), CompileError> {
-        let Some(labels) = labels else {
-            return Ok(());
-        };
-        for side in sides {
-            if let Expr::Value(sqlparser::ast::ValueWithSpan {
-                value: sqlparser::ast::Value::SingleQuotedString(literal),
-                ..
-            }) = crate::literals::value_column(side)
-            {
-                if !labels.iter().any(|label| label == literal) {
-                    return Err(CompileError::RefusedByEngine {
-                        engine: core::any::type_name::<B>(),
-                        reason: format!(
-                            "'{literal}' is no label of the enumerated type, and the engine \
-                             answers `invalid input value for enum`"
-                        ),
-                    });
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Two strings with no column between them compare under the database

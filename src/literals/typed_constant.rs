@@ -310,10 +310,19 @@ mod tests {
             .tri()
     }
 
-    /// The SQLSTATE `condition` is refused with at compile time.
+    /// The SQLSTATE `condition` is refused with at compile time, raised
+    /// parsing the condition or folding a constant of it.
     fn raised(condition: &str) -> sqlstate::SqlState {
         match compile(condition) {
             Err(CompileError::ConstantRaises { sqlstate, .. }) => sqlstate,
+            Err(CompileError::RefusedByEngine {
+                engine: "PostgreSQL",
+                reason,
+            }) => reason
+                .split_once("SQLSTATE ")
+                .and_then(|(_, code)| code.get(..5))
+                .and_then(|code| code.parse().ok())
+                .unwrap_or_else(|| panic!("{condition} is refused naming no SQLSTATE, {reason}")),
             other => panic!("{condition} raises, compiled to {other:?}"),
         }
     }
@@ -467,6 +476,10 @@ mod tests {
             "owner = CAST(1 AS integer)",
             "tenant = CAST('x' AS text)",
             "feeling = 'happy'::text",
+        ] {
+            assert_eq!(raised(condition), pg::UNDEFINED_FUNCTION, "{condition}");
+        }
+        for condition in [
             "code = 'ab '::text",
             "seen = CAST('2026-12-15 00:00:00+00' AS timestamptz)",
             "qty + CAST(1 AS integer) > 1",
@@ -482,19 +495,17 @@ mod tests {
 
     /// A type that is no built-in, a cast sql-values does not model, a
     /// literal that is no quoted text, a type the VM does not compare, a
-    /// cast of no constant, a call with a clause or a named argument and a
+    /// cast of no constant, a call with a named argument and a
     /// name the catalog cannot resolve are each left to PostgreSQL.
     #[test]
     fn a_constant_the_vm_does_not_carry_is_refused() {
         for condition in [
-            "owner = CAST('happy' AS mood)",
-            "owner = CAST('(1,2)' AS point)",
+            "feeling = CAST('happy' AS mood)",
+            "CAST('(1,2)' AS point) IS NULL",
             "owner = CAST(X'61' AS text)",
-            "owner = CAST('1.5' AS real)",
+            "price = CAST('1.5' AS real)",
             "qty = CAST(-qty AS integer)",
-            "qty = CAST(-'1' AS integer)",
-            "owner = lower(DISTINCT 'A')",
-            "seen = make_interval(days => 1)",
+            "make_interval(days => 1) IS NULL",
             "qty IN (a.b.c.f(1))",
         ] {
             assert!(unsupported(condition), "{condition} compiled");
@@ -510,7 +521,6 @@ mod tests {
             "qty = ANY(CAST(1 AS integer))",
             "qty = ANY(CAST(NULL AS integer))",
             "price = ANY(ARRAY[CAST('1.5' AS real)])",
-            "qty = ANY(ARRAY[CAST('x' AS integer), CAST('99999999999' AS integer)])",
         ] {
             assert!(unsupported(condition), "{condition} compiled");
         }
@@ -547,6 +557,7 @@ mod tests {
             "qty <> ALL(CAST('{x}' AS integer[]))",
             "CAST('x' AS integer) IS NULL",
             "CAST('x' AS integer) IS DISTINCT FROM 2",
+            "qty = ANY(ARRAY[CAST('x' AS integer), CAST('99999999999' AS integer)])",
         ] {
             assert_eq!(
                 raised(condition),
