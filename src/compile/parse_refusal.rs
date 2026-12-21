@@ -6,7 +6,7 @@ use sql_traits::prelude::{DatabaseLike, IdentifierCase};
 use sql_traits::structs::{ExpressionScope, SemanticProofs};
 use sqlparser::ast::Expr;
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser_expr_eval::{evaluate, Guarantees};
+use sqlparser_expr_eval::{evaluate, Guarantees, Raises};
 use std::format;
 
 /// Refuses `condition`, read against the table `table_id` of `database`, when
@@ -40,10 +40,10 @@ pub fn postgres(
                 &mut proofs.view(),
                 &Guarantees::new(),
             )
-            .ok()?
-            .parse_refusal()?
-            .sqlstate()
-        });
+            .ok()
+            .and_then(|evaluation| evaluation.parse_refusal())
+        })
+        .and_then(Raises::sqlstate);
     refusal.map_or(Ok(()), |sqlstate| {
         Err(CompileError::RefusedByEngine {
             engine: "PostgreSQL",
