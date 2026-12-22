@@ -36,7 +36,9 @@ pub fn postgres(
 /// Why PostgreSQL refuses `condition` while it parses it, `None` where it is
 /// not known to.
 fn refusal(condition: &Expr, table_id: TableId, database: &PgDieselDatabase) -> Option<String> {
-    let table = database.table_by_id(usize::try_from(table_id).ok()?)?;
+    let table = usize::try_from(table_id)
+        .ok()
+        .and_then(|table_id| database.table_by_id(table_id))?;
     let mut proofs = SemanticProofs::for_expression(
         condition,
         &ExpressionScope::Table(table),
@@ -44,15 +46,17 @@ fn refusal(condition: &Expr, table_id: TableId, database: &PgDieselDatabase) -> 
         <Postgres as Backend>::COLUMN_NAME_CASE,
     )
     .ok()?;
-    let evaluation = evaluate(
+    evaluate(
         condition,
         &PostgreSqlDialect {},
         &mut proofs.view(),
         &Guarantees::new(),
     )
-    .ok()?;
-    let sqlstate = evaluation.parse_refusal()?.sqlstate()?;
-    Some(reason(evaluation.parse_refusal_message(), sqlstate))
+    .ok()
+    .and_then(|evaluation| {
+        let sqlstate = evaluation.parse_refusal()?.sqlstate()?;
+        Some(reason(evaluation.parse_refusal_message(), sqlstate))
+    })
 }
 
 /// `message` followed by `sqlstate`, or `sqlstate` alone where the message

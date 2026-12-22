@@ -925,6 +925,7 @@ const REFUSED: &[Case] = &[
     case("zz IS TRUE", &[], Raises("42703")),
     case("NOT zz", &[], Raises("42703")),
     case("zz = current_setting('app.a')", &[], Raises("42703")),
+    case("(b, s) = (1, 2, 3) OR s = 1", &[], Raises("42601")),
     case("s LIKE 'a' ESCAPE s", &[("s", "a")], Raises("22025")),
     case("s LIKE 'a' ESCAPE 'ab'", &[("s", "a")], Raises("22025")),
 ];
@@ -1406,6 +1407,19 @@ fn refusal_reason(ddl: &str, condition: &str) -> String {
         Err(error) => panic!("{condition}: {error:?}"),
         Ok(_) => panic!("{condition}: compiled"),
     }
+}
+
+#[test]
+fn a_table_the_catalog_lacks_is_refused_by_its_column() {
+    let condition = Parser::new(&PostgreSqlDialect {})
+        .try_with_sql("b > 0")
+        .and_then(|mut parser| parser.parse_expr())
+        .expect("the condition parses");
+    let refused = compile::<Postgres>(&condition, 99, &database(), &PostgreSqlDialect {});
+    assert!(matches!(
+        refused,
+        Err(CompileError::UnknownColumn { table_id: 99, column }) if column == "b"
+    ));
 }
 
 #[test]
