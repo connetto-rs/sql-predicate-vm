@@ -124,6 +124,10 @@ fn fold(constant: &Expr, database: &PgDieselDatabase) -> Result<Folded, CompileE
             |sqlstate| CompileError::ConstantRaises {
                 engine: "PostgreSQL",
                 sqlstate,
+                reason: crate::compile::parse_refusal::reason(
+                    evaluation.raises_message(),
+                    sqlstate,
+                ),
                 constant: constant.to_string(),
             },
         ));
@@ -319,8 +323,8 @@ mod tests {
                 engine: "PostgreSQL",
                 reason,
             }) => reason
-                .strip_prefix("it raises SQLSTATE ")
-                .and_then(|code| code.get(..5))
+                .rsplit_once("SQLSTATE ")
+                .and_then(|(_, code)| code.get(..5))
                 .and_then(|code| code.parse().ok())
                 .expect("the refusal names its SQLSTATE"),
             other => panic!("{condition} raises, compiled to {other:?}"),
