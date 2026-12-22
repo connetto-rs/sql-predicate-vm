@@ -386,6 +386,9 @@ const CASES: &[Case] = &[
     case("by < '\\x01'", &[("by", "\\x00ff")], True),
     case("by > '\\x00'", &[("by", "\\x00ff")], True),
     case("by = 'ab'", &[("by", "\\x6162")], True),
+    case("by = '\\xDEADBEEF'", &[("by", "\\xdeadbeef")], True),
+    case("by = '\\x'", &[("by", "\\x")], True),
+    case("by = 'a\\000\\\\'", &[("by", "\\x61005c")], True),
     case("j IS NOT NULL", &[("j", "{\"a\": 1}")], True),
     // Typed constants.
     case("n = CAST('1.5' AS numeric)", &[("n", "1.50")], True),
@@ -658,6 +661,12 @@ const ROUTED: &[Case] = &[
         True,
     ),
     case("by = CAST('\\x01' AS bytea)", &[("by", "\\x01")], True),
+    case("COALESCE(by, X'00') = '\\x00'", &[], Raises("42804")),
+    case(
+        "CASE WHEN bo THEN by ELSE X'00' END = by",
+        &[],
+        Raises("42804"),
+    ),
     case("dt < DATE 'infinity'", &[("dt", "2026-01-01")], True),
     case("c = 'ab'::text", &[("c", "ab")], True),
     case("i + CAST(1 AS integer) = 2", &[("i", "1")], True),
@@ -876,6 +885,17 @@ const REFUSED_WHILE_PARSING: &[Case] = &[
     case("COALESCE(b, TRUE) = 1", &[], Raises("42804")),
     case("bo OR b", &[], Raises("42804")),
     case("b > 0 OR b", &[], Raises("42804")),
+    case("by = X'DEADBEEF'", &[], Raises("42883")),
+    case("by = X''", &[], Raises("42883")),
+    case("by > X'00'", &[], Raises("42883")),
+    case("X'00' = by", &[], Raises("42883")),
+    case("by IN (X'00')", &[], Raises("42883")),
+    case("by IN ('\\x00', X'00')", &[], Raises("42883")),
+    case("by BETWEEN X'00' AND X'01'", &[], Raises("42883")),
+    case("by IS DISTINCT FROM X'00'", &[], Raises("42883")),
+    case("COALESCE(by, by) = X'00'", &[], Raises("42883")),
+    case("by = ANY(ARRAY[X'00'])", &[], Raises("42883")),
+    case("by = CAST(X'00' AS bytea)", &[], Raises("42846")),
 ];
 
 /// Conditions PostgreSQL raises on for every row, which the VM does not
