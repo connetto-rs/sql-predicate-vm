@@ -925,6 +925,7 @@ const REFUSED: &[Case] = &[
     case("zz IS TRUE", &[], Raises("42703")),
     case("NOT zz", &[], Raises("42703")),
     case("zz = current_setting('app.a')", &[], Raises("42703")),
+    case("(b, s) = (1, 2, 3) OR s = 1", &[], Raises("42601")),
     case("s LIKE 'a' ESCAPE s", &[("s", "a")], Raises("22025")),
     case("s LIKE 'a' ESCAPE 'ab'", &[("s", "a")], Raises("22025")),
 ];
@@ -1375,7 +1376,11 @@ fn a_condition_postgresql_refuses_while_parsing_is_refused_with_its_sqlstate() {
                 Err(CompileError::RefusedByEngine {
                     engine: "PostgreSQL",
                     reason,
-                }) if reason.contains(&format!("SQLSTATE {expected} ")) => None,
+                }) if reason == format!("SQLSTATE {expected}")
+                    || reason.ends_with(&format!(" (SQLSTATE {expected})")) =>
+                {
+                    None
+                }
                 Err(error) => Some(format!("{}: {error:?}", case.condition)),
                 Ok(_) => Some(format!("{}: compiled", case.condition)),
             }
@@ -1384,6 +1389,144 @@ fn a_condition_postgresql_refuses_while_parsing_is_refused_with_its_sqlstate() {
     assert!(
         wrong.is_empty(),
         "refused otherwise than PostgreSQL:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// The reason `condition` over `t` of `ddl` is refused with.
+fn refusal_reason(ddl: &str, condition: &str) -> String {
+    let lease = POOL.lease().expect("a cluster comes free");
+    let database = lease.create_database().expect("the database is created");
+    database.apply(ddl).expect("the DDL applies");
+    let database = database.read(["public"]).expect("the catalog reads");
+    match compiled(condition, &database) {
+        Err(CompileError::RefusedByEngine {
+            engine: "PostgreSQL",
+            reason,
+        }) => reason,
+        Err(error) => panic!("{condition}: {error:?}"),
+        Ok(_) => panic!("{condition}: compiled"),
+    }
+}
+
+#[test]
+fn a_table_the_catalog_lacks_is_refused_by_its_column() {
+    let condition = Parser::new(&PostgreSqlDialect {})
+        .try_with_sql("b > 0")
+        .and_then(|mut parser| parser.parse_expr())
+        .expect("the condition parses");
+    let refused = compile::<Postgres>(&condition, 99, &database(), &PostgreSqlDialect {});
+    assert!(matches!(
+        refused,
+        Err(CompileError::UnknownColumn { table_id: 99, column }) if column == "b"
+    ));
+}
+
+#[test]
+fn a_parse_refusal_names_what_postgresql_rejects() {
+    let numbers = "CREATE TABLE t (id INT PRIMARY KEY, n BIGINT, s SMALLINT);";
+    let payloads = "CREATE TABLE t (id INT PRIMARY KEY, payload JSON, bin JSONB);";
+    for (ddl, condition, reason) in [
+        (
+            numbers,
+            "n = CAST('abc' AS bigint)",
+            "invalid input syntax for type bigint: \"abc\" (SQLSTATE 22P02)",
+        ),
+        (
+            numbers,
+            "(NULL + NULL) IS NULL",
+            "operator is not unique: unknown + unknown (SQLSTATE 42725)",
+        ),
+        (
+            numbers,
+            "(- NULL) IS NULL",
+            "operator is not unique: - unknown (SQLSTATE 42725)",
+        ),
+        (
+            payloads,
+            "payload > '{}'",
+            "operator does not exist: json > unknown (SQLSTATE 42883)",
+        ),
+        (
+            payloads,
+            "payload = '{}'",
+            "operator does not exist: json = unknown (SQLSTATE 42883)",
+        ),
+        (
+            payloads,
+            "payload IS NOT DISTINCT FROM '{}'",
+            "operator does not exist: json = unknown (SQLSTATE 42883)",
+        ),
+    ] {
+        assert_eq!(refusal_reason(ddl, condition), reason, "{condition}");
+    }
+}
+
+/// Each reason is the message and SQLSTATE PostgreSQL 18 reports.
+#[test]
+fn a_raising_constant_carries_the_message_postgresql_reports() {
+    let lease = POOL.lease().expect("a cluster comes free");
+    let database = table_t(&lease);
+    let catalog = database.read(["public"]).expect("the catalog reads");
+    let mut connection = database.connect().expect("connects");
+    for case in RAISING {
+        let Raises(sqlstate) = case.answer else {
+            panic!("{} records no SQLSTATE", case.condition);
+        };
+        let Err(diesel::result::Error::DatabaseError(_, report)) =
+            connection.batch_execute(&format!("SELECT ({})::text FROM t", case.condition))
+        else {
+            panic!("PostgreSQL runs {}", case.condition);
+        };
+        let Err(CompileError::ConstantRaises { reason, .. }) = compiled(case.condition, &catalog)
+        else {
+            panic!("{} raises folding no constant", case.condition);
+        };
+        assert_eq!(
+            reason,
+            format!("{} (SQLSTATE {sqlstate})", report.message()),
+            "{}",
+            case.condition
+        );
+    }
+}
+
+/// A reason giving a message gives the one PostgreSQL 18 reports.
+#[test]
+fn a_parse_refusal_words_its_message_as_postgresql_does() {
+    let lease = POOL.lease().expect("a cluster comes free");
+    let database = table_t(&lease);
+    let catalog = database.read(["public"]).expect("the catalog reads");
+    let mut connection = database.connect().expect("connects");
+    let wrong = REFUSED_WHILE_PARSING
+        .iter()
+        .filter_map(|case| {
+            let Raises(sqlstate) = case.answer else {
+                panic!("{} records no SQLSTATE", case.condition);
+            };
+            let message = match connection
+                .batch_execute(&format!("SELECT ({})::text FROM t", case.condition))
+            {
+                Err(diesel::result::Error::DatabaseError(_, report)) => {
+                    report.message().to_string()
+                }
+                other => panic!("{}: {other:?}", case.condition),
+            };
+            let reported = format!("{message} (SQLSTATE {sqlstate})");
+            match compiled(case.condition, &catalog) {
+                Err(CompileError::RefusedByEngine { reason, .. })
+                    if reason == reported || reason == format!("SQLSTATE {sqlstate}") =>
+                {
+                    None
+                }
+                Err(error) => Some(format!("{}: {reported}: {error:?}", case.condition)),
+                Ok(_) => Some(format!("{}: compiled", case.condition)),
+            }
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        wrong.is_empty(),
+        "worded otherwise than PostgreSQL:\n{}",
         wrong.join("\n")
     );
 }

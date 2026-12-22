@@ -41,12 +41,16 @@ pub enum CompileError {
     },
     /// The engine raises an error folding a typed constant of the condition,
     /// as PostgreSQL raises `22003` for `CAST(40000 AS smallint)`.
-    #[error("{engine} raises SQLSTATE {sqlstate} folding {constant}")]
+    #[error("{engine} raises {reason} folding {constant}")]
     ConstantRaises {
         /// Which engine raises it.
         engine: &'static str,
         /// The SQLSTATE the engine raises.
         sqlstate: sqlstate::SqlState,
+        /// The engine's own message and SQLSTATE, as `smallint out of range
+        /// (SQLSTATE 22003)`, or the SQLSTATE alone where the message is not
+        /// known.
+        reason: String,
         /// The constant, as the condition writes it.
         constant: String,
     },
