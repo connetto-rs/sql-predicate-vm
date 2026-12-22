@@ -19,7 +19,6 @@ use std::vec::Vec;
 
 pub use column_ref::resolve_column_ref;
 pub(crate) use column_ref::{coalesce_arguments, value_column};
-pub use parse_helpers::hex_upper;
 
 /// A typed constant's kind beside its value, as
 /// [`SqlLiteralParse::typed_constant`] folds it.
@@ -268,6 +267,17 @@ mod tests {
         let sql = SqlValue::Boolean(true);
         let err = Postgres::<Pg18>::parse_literal(&sql, ScalarFamily::Int.into()).unwrap_err();
         assert!(matches!(err, CompileError::TypeError(_)));
+    }
+
+    /// `X'00'` is a bit string constant, which PostgreSQL has no cast from to
+    /// `bytea`.
+    #[test]
+    fn a_bit_string_constant_is_no_bytea_literal() {
+        let sql = SqlValue::HexStringLiteral("00".to_string());
+        assert!(matches!(
+            Postgres::<Pg18>::parse_literal(&sql, ScalarFamily::Bytes.into()),
+            Err(CompileError::TypeError(_))
+        ));
     }
 
     #[test]

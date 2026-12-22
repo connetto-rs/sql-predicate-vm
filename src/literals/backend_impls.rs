@@ -1,8 +1,8 @@
 //! `SqlLiteralParse` for [`Postgres`].
 
 use super::parse_helpers::{
-    err_shape, parse_decimal_literal, parse_f64_literal, parse_hex_bytes, parse_i64_literal,
-    parse_interval_literal, parse_json, quoted_string,
+    err_shape, parse_decimal_literal, parse_f64_literal, parse_i64_literal, parse_interval_literal,
+    parse_json, quoted_string,
 };
 use super::{parse_custom_literal, SqlLiteralParse};
 use crate::backend::pg_text::{cell_value, CellValueError};
@@ -15,7 +15,6 @@ use pg_diesel::PgDieselDatabase;
 use sql_values::postgres::PgJsonb;
 use sqlparser::ast::Value as SqlValue;
 use std::string::{String, ToString};
-use std::vec::Vec;
 
 /// Parse `sql` as `target` for a backend on the standard carriers, asking `specific` first for
 /// the families whose literal the backend spells its own way, which include every date and time.
@@ -25,7 +24,7 @@ fn parse_standard_literal<B>(
     specific: impl FnOnce(ScalarFamily) -> Option<Result<Value<B>, CompileError>>,
 ) -> Result<Value<B>, CompileError>
 where
-    B: SqlLiteralParse<Int = i64, Float = f64, String = String, Bytes = Vec<u8>>,
+    B: SqlLiteralParse<Int = i64, Float = f64, String = String>,
 {
     if matches!(sql, SqlValue::Null) {
         return Ok(Value::Null);
@@ -50,9 +49,6 @@ where
         (ScalarFamily::String, _) => quoted_string(sql)
             .map(|s| Value::String(s.to_string()))
             .ok_or_else(|| err_shape(sql, target)),
-        (ScalarFamily::Bytes, SqlValue::HexStringLiteral(s)) => {
-            Ok(Value::Bytes(parse_hex_bytes(s, sql)?))
-        }
         (ScalarFamily::Decimal, SqlValue::Number(n, _)) => {
             Ok(Value::Decimal(parse_decimal_literal::<B::Decimal>(n, sql)?))
         }
