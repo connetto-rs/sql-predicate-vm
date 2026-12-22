@@ -1,8 +1,9 @@
 //! Conditions PostgreSQL refuses while it parses them, before any row runs.
 
+use crate::backend::{Backend, Postgres};
 use crate::{CompileError, TableId};
 use pg_diesel::PgDieselDatabase;
-use sql_traits::prelude::{DatabaseLike, IdentifierCase};
+use sql_traits::prelude::DatabaseLike;
 use sql_traits::structs::{ExpressionScope, SemanticProofs};
 use sqlparser::ast::Expr;
 use sqlparser::dialect::PostgreSqlDialect;
@@ -29,7 +30,7 @@ pub fn postgres(
                 condition,
                 &ExpressionScope::Table(table),
                 database,
-                IdentifierCase::Folded,
+                <Postgres as Backend>::COLUMN_NAME_CASE,
             )
             .ok()
         })

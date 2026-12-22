@@ -20,7 +20,7 @@ use std::sync::LazyLock;
 const MOOD: &str = "mood AS ENUM ('sad', 'ok', 'happy')";
 
 /// The columns of table `t`, in declaration order.
-const COLUMNS: [(&str, &str); 24] = [
+const COLUMNS: [(&str, &str); 26] = [
     ("i", "integer"),
     ("b", "bigint"),
     ("sm", "smallint"),
@@ -45,6 +45,8 @@ const COLUMNS: [(&str, &str); 24] = [
     ("p", "point"),
     ("e", "mood"),
     ("a", "bigint[][]"),
+    ("\"Amount\"", "text"),
+    ("amount", "integer"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +81,13 @@ const fn case(
 }
 
 const CASES: &[Case] = &[
+    // Two columns whose names differ in case alone.
+    case("amount > 1", &[("amount", "2")], True),
+    case("amount = 1", &[("amount", "2")], False),
+    case("amount + amount > 1", &[("amount", "1")], True),
+    case("AMOUNT = 1", &[("amount", "1")], True),
+    case("\"amount\" = 1", &[("amount", "1")], True),
+    case("\"Amount\" = 'a'", &[("amount", "1")], Null),
     // Integers.
     case("i = 1", &[("i", "1")], True),
     case("i = 1", &[("i", "2")], False),
@@ -732,6 +741,8 @@ const ROUTED: &[Case] = &[
 ];
 
 const REFUSED_WHILE_PARSING: &[Case] = &[
+    case("\"Amount\" > 1", &[], Raises("42883")),
+    case("i = \"ABS\"(-1)", &[("i", "1")], Raises("42883")),
     case("i <=> 1", &[("i", "1")], Raises("42883")),
     case("e LIKE 'o%'", &[("e", "ok")], Raises("42883")),
     case("e = s", &[("e", "ok"), ("s", "ok")], Raises("42883")),
@@ -896,6 +907,8 @@ const REFUSED_WHILE_PARSING: &[Case] = &[
     case("COALESCE(by, by) = X'00'", &[], Raises("42883")),
     case("by = ANY(ARRAY[X'00'])", &[], Raises("42883")),
     case("by = CAST(X'00' AS bytea)", &[], Raises("42846")),
+    case("i = ANY(CAST(1 AS integer))", &[], Raises("42809")),
+    case("i = ALL(CAST(NULL AS integer))", &[], Raises("42809")),
 ];
 
 /// Conditions PostgreSQL raises on for every row, which the VM does not

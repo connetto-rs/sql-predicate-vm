@@ -103,7 +103,7 @@ fn fold(constant: &Expr, database: &PgDieselDatabase) -> Result<Folded, CompileE
         constant,
         &ExpressionScope::Empty,
         database,
-        IdentifierCase::Folded,
+        IdentifierCase::AsWritten,
     )
     .map_err(|error| not_folded(&error))?;
     let mut view = proofs.view();
@@ -355,6 +355,22 @@ mod tests {
         assert_eq!(truth("qty < 1.5::double precision", &one), Tri::True);
     }
 
+    /// No function is named `ABS`, so PostgreSQL raises `42883` on `"ABS"(-1)`.
+    #[test]
+    fn a_quoted_function_name_is_read_as_written() {
+        let database = crate::testdb::database(DDL);
+        let folded = |constant: &str| {
+            let constant = sqlparser::parser::Parser::new(&PostgreSqlDialect {})
+                .try_with_sql(constant)
+                .and_then(|mut parser| parser.parse_expr())
+                .expect("the constant parses");
+            super::fold(&constant, &database).is_ok()
+        };
+        assert!(folded("ABS(-1)"));
+        assert!(folded("\"abs\"(-1)"));
+        assert!(!folded("\"ABS\"(-1)"));
+    }
+
     #[test]
     fn a_numeric_constant_takes_its_modifier() {
         assert_eq!(
@@ -519,11 +535,11 @@ mod tests {
     fn a_constant_set_the_vm_does_not_carry_is_refused() {
         for condition in [
             "qty = ANY(CAST(1 AS integer))",
-            "qty = ANY(CAST(NULL AS integer))",
-            "price = ANY(ARRAY[CAST('1.5' AS real)])",
+            "qty = ALL(CAST(NULL AS integer))",
         ] {
-            assert!(unsupported(condition), "{condition} compiled");
+            assert_eq!(raised(condition), pg::WRONG_OBJECT_TYPE, "{condition}");
         }
+        assert!(unsupported("price = ANY(ARRAY[CAST('1.5' AS real)])"));
     }
 
     /// Each is refused as the same comparison written with `=` is.
