@@ -535,11 +535,11 @@ mod tests {
     fn a_constant_set_the_vm_does_not_carry_is_refused() {
         for condition in [
             "qty = ANY(CAST(1 AS integer))",
-            "qty = ANY(CAST(NULL AS integer))",
-            "price = ANY(ARRAY[CAST('1.5' AS real)])",
+            "qty = ALL(CAST(NULL AS integer))",
         ] {
-            assert!(unsupported(condition), "{condition} compiled");
+            assert_eq!(raised(condition), pg::WRONG_OBJECT_TYPE, "{condition}");
         }
+        assert!(unsupported("price = ANY(ARRAY[CAST('1.5' AS real)])"));
     }
 
     /// Each is refused as the same comparison written with `=` is.

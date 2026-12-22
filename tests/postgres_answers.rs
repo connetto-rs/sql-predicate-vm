@@ -907,6 +907,8 @@ const REFUSED_WHILE_PARSING: &[Case] = &[
     case("COALESCE(by, by) = X'00'", &[], Raises("42883")),
     case("by = ANY(ARRAY[X'00'])", &[], Raises("42883")),
     case("by = CAST(X'00' AS bytea)", &[], Raises("42846")),
+    case("i = ANY(CAST(1 AS integer))", &[], Raises("42809")),
+    case("i = ALL(CAST(NULL AS integer))", &[], Raises("42809")),
 ];
 
 /// Conditions PostgreSQL raises on for every row, which the VM does not
