@@ -180,58 +180,17 @@ pub fn parse_custom_literal<B: SqlLiteralParse>(
 pub fn interval_literal(
     interval: &sqlparser::ast::Interval,
 ) -> Result<crate::backend::Interval, CompileError> {
-    use sql_values::postgres::{IntervalFields, IntervalTypmod};
-    use sqlparser::ast::DateTimeField as Field;
+    use sql_values::postgres::BuiltinType;
 
     let refused = || CompileError::TypeError(format!("cannot read {interval} as an interval"));
     let sqlparser::ast::Expr::Value(value) = interval.value.as_ref() else {
         return Err(refused());
     };
     let text = parse_helpers::quoted_string(&value.value).ok_or_else(refused)?;
-    let fields = match (&interval.leading_field, &interval.last_field) {
-        (None, None) => None,
-        (Some(Field::Year), None) => Some(IntervalFields::Year),
-        (Some(Field::Month), None) => Some(IntervalFields::Month),
-        (Some(Field::Day), None) => Some(IntervalFields::Day),
-        (Some(Field::Hour), None) => Some(IntervalFields::Hour),
-        (Some(Field::Minute), None) => Some(IntervalFields::Minute),
-        (Some(Field::Second), None) => Some(IntervalFields::Second),
-        (Some(Field::Year), Some(Field::Month)) => Some(IntervalFields::YearToMonth),
-        (Some(Field::Day), Some(Field::Hour)) => Some(IntervalFields::DayToHour),
-        (Some(Field::Day), Some(Field::Minute)) => Some(IntervalFields::DayToMinute),
-        (Some(Field::Day), Some(Field::Second)) => Some(IntervalFields::DayToSecond),
-        (Some(Field::Hour), Some(Field::Minute)) => Some(IntervalFields::HourToMinute),
-        (Some(Field::Hour), Some(Field::Second)) => Some(IntervalFields::HourToSecond),
-        (Some(Field::Minute), Some(Field::Second)) => Some(IntervalFields::MinuteToSecond),
-        _ => return Err(refused()),
-    };
-    // `SECOND(p)` alone carries its precision as the leading one.
-    let precision = match (fields, interval.leading_precision) {
-        (Some(IntervalFields::Second), Some(precision))
-            if interval.fractional_seconds_precision.is_none() =>
-        {
-            Some(precision)
-        }
-        (_, None) => interval.fractional_seconds_precision,
-        (_, Some(_)) => return Err(refused()),
-    };
-    // PostgreSQL's grammar takes a precision only after `SECOND`.
-    if precision.is_some()
-        && !matches!(
-            fields,
-            None | Some(
-                IntervalFields::Second
-                    | IntervalFields::DayToSecond
-                    | IntervalFields::HourToSecond
-                    | IntervalFields::MinuteToSecond
-            )
-        )
-    {
+    let Some(BuiltinType::Interval(typmod)) = sqlparser_expr_eval::interval_literal_type(interval)
+    else {
         return Err(refused());
-    }
-    // PostgreSQL clamps a precision above six, so any wider one reads as six.
-    let precision = precision.map(|precision| u8::try_from(precision).unwrap_or(u8::MAX));
-    let typmod = IntervalTypmod::new(fields, precision).ok_or_else(refused)?;
+    };
     sql_values::postgres::parse_interval_typmod(text, typmod)
         .map(crate::backend::Interval::from)
         .map_err(|_| refused())
@@ -430,30 +389,33 @@ mod tests {
         }
     }
 
-    /// A fractional precision on a field list that does not end in `SECOND`
-    /// is refused, whatever shape the parser hands over.
+    /// A precision is read only where PostgreSQL's grammar takes one, as
+    /// the leading precision of `SECOND(p)`, whatever shape it is handed
+    /// over in.
     #[test]
     fn a_precision_without_seconds_is_refused() {
-        let interval = |field| sqlparser::ast::Interval {
-            value: std::boxed::Box::new(sqlparser::ast::Expr::value(SqlValue::SingleQuotedString(
-                "1".into(),
-            ))),
-            leading_field: Some(field),
-            leading_precision: None,
-            last_field: None,
-            fractional_seconds_precision: Some(3),
-        };
-        for (field, refused) in [
-            (sqlparser::ast::DateTimeField::Day, true),
-            (sqlparser::ast::DateTimeField::Second, false),
+        let interval =
+            |field, leading_precision, fractional_seconds_precision| sqlparser::ast::Interval {
+                value: std::boxed::Box::new(sqlparser::ast::Expr::value(
+                    SqlValue::SingleQuotedString("1".into()),
+                )),
+                leading_field: Some(field),
+                leading_precision,
+                last_field: None,
+                fractional_seconds_precision,
+            };
+        for (field, leading, fractional, refused) in [
+            (sqlparser::ast::DateTimeField::Day, None, Some(3), true),
+            (sqlparser::ast::DateTimeField::Second, None, Some(3), true),
+            (sqlparser::ast::DateTimeField::Second, Some(3), None, false),
         ] {
             assert_eq!(
                 matches!(
-                    super::interval_literal(&interval(field.clone())),
+                    super::interval_literal(&interval(field.clone(), leading, fractional)),
                     Err(CompileError::TypeError(_))
                 ),
                 refused,
-                "{field:?}"
+                "{field:?} {leading:?} {fractional:?}"
             );
         }
     }
